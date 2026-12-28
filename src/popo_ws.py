@@ -1,0 +1,198 @@
+"""POPO long-connection bridge for the AE seal bot.
+
+The SDK receives group @bot events; this process forwards only the configured
+group to the existing Node receiver, which owns the business workflow.
+"""
+
+import json
+import logging
+import os
+import sys
+import urllib.request
+import time
+import re
+import threading
+
+from popo_sdk import EventDispatcher, PopoWsClient
+
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    stream=sys.stdout,
+)
+
+
+def load_dotenv():
+    env_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), ".env")
+    if not os.path.exists(env_path):
+        return
+    with open(env_path, "r", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip())
+
+
+load_dotenv()
+
+GROUP_TID = os.getenv("POPO_GROUP_TID", "8232468")
+FORWARD_URL = os.getenv("AE_WS_FORWARD_URL", "http://127.0.0.1:8797")
+APP_KEY = os.getenv("POPO_APP_KEY", "")
+APP_SECRET = os.getenv("POPO_APP_SECRET", "")
+AES_KEY = os.getenv("POPO_AES_KEY", "")
+PENDING_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "work", "ws-pending")
+
+
+def as_payload(event):
+    data = event.event_data
+    return {
+        "eventType": getattr(event.event_type, "value", str(event.event_type)),
+        "eventData": {
+            "msgType": data.msg_type,
+            "uuid": data.uuid,
+            "from": data.from_,
+            "to": data.to,
+            "notify": data.notify,
+            "addtime": data.addtime,
+            "sessionType": data.session_type,
+            "sessionId": data.session_id,
+            "atType": data.at_type,
+            "atList": data.at_list,
+            "robotIds": data.robot_ids,
+            "quoteInfo": data.quote_info,
+            "quoteInfos": data.quote_infos,
+            "fileInfo": data.file_info,
+            "audioInfo": data.audio_info,
+            "videoInfo": data.video_info,
+            "mergeList": data.merge_list,
+            "mergeTitle": data.merge_title,
+            "enhanceNotify": data.enhance_notify,
+            "timetag": data.timetag,
+            "robotId": data.robot_id,
+        },
+    }
+
+
+def post_payload(payload):
+    request = urllib.request.Request(
+        FORWARD_URL,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=10) as response:
+        if response.status >= 300:
+            raise RuntimeError(f"AE receiver returned HTTP {response.status}")
+
+
+def safe_name(value):
+    return re.sub(r"[^0-9A-Za-z_.-]+", "_", str(value or "event"))[:120]
+
+
+def spool_payload(payload_obj):
+    os.makedirs(PENDING_DIR, exist_ok=True)
+    data = payload_obj.get("eventData", {})
+    uuid = safe_name(data.get("uuid"))
+    path = os.path.join(PENDING_DIR, f"{int(time.time() * 1000)}-{uuid}.json")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(payload_obj, handle, ensure_ascii=False)
+    os.replace(tmp, path)
+    print(f"[ae-ws] spooled pending event {path}", file=sys.stderr, flush=True)
+
+
+def replay_pending_once():
+    if not os.path.isdir(PENDING_DIR):
+        return
+    for name in sorted(os.listdir(PENDING_DIR)):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(PENDING_DIR, name)
+        try:
+            with open(path, "rb") as handle:
+                payload = handle.read()
+            post_payload(payload)
+            os.remove(path)
+            print(f"[ae-ws] replayed pending event {name}", flush=True)
+        except Exception as exc:
+            print(f"[ae-ws] pending replay failed for {name}: {exc}", file=sys.stderr, flush=True)
+            return
+
+
+def replay_loop():
+    while True:
+        try:
+            replay_pending_once()
+        except Exception as exc:
+            print(f"[ae-ws] replay loop error: {exc}", file=sys.stderr, flush=True)
+        time.sleep(15)
+
+
+def forward(event):
+    data = event.event_data
+    group_id = str(data.session_id or data.to or "")
+    print(
+        f"[ae-ws] event type={getattr(event.event_type, 'value', event.event_type)} "
+        f"uuid={data.uuid} session={group_id} msg_type={data.msg_type}",
+        flush=True,
+    )
+    if group_id != str(GROUP_TID):
+        print(f"[ae-ws] ignored non-target group {group_id}", flush=True)
+        return
+    payload_obj = as_payload(event)
+    payload = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    for attempt in range(1, 4):
+        try:
+            post_payload(payload)
+            return
+        except Exception as exc:
+            if attempt == 3:
+                print(f"[ae-ws] forward failed after {attempt} attempts: {exc}", file=sys.stderr, flush=True)
+                spool_payload(payload_obj)
+            else:
+                print(f"[ae-ws] forward retry {attempt}/2: {exc}", file=sys.stderr, flush=True)
+                time.sleep(attempt)
+
+
+def main():
+    missing = [name for name, value in {
+        "POPO_APP_KEY": APP_KEY,
+        "POPO_APP_SECRET": APP_SECRET,
+        "POPO_AES_KEY": AES_KEY,
+    }.items() if not value]
+    if missing:
+        raise SystemExit("缺少长连接配置: " + ", ".join(missing))
+
+    threading.Thread(target=replay_loop, daemon=True).start()
+    dispatcher = EventDispatcher()
+    dispatcher.on_group_at_message(forward)
+    print(f"[ae-ws] listening for group {GROUP_TID}; forwarding to {FORWARD_URL}", flush=True)
+    # The SDK normally reconnects by itself, but a terminal client exit or an
+    # unexpected SDK exception must not silently disable the subscription.
+    delay = 2
+    while True:
+        client = PopoWsClient(
+            app_key=APP_KEY,
+            app_secret=APP_SECRET,
+            aes_key=AES_KEY,
+            event_dispatcher=dispatcher,
+        )
+        try:
+            client.start()
+            print("[ae-ws] client stopped; restarting", flush=True)
+            delay = 2
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            print(f"[ae-ws] client crashed: {exc!r}; restarting", file=sys.stderr, flush=True)
+        time.sleep(delay)
+        delay = min(delay * 2, 60)
+
+
+if __name__ == "__main__":
+    main()
+
+

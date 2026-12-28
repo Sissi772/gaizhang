@@ -1,0 +1,12 @@
+.env
+work/
+*.log
+__pycache__/
+*.pyc
+*.bak-*
+node_modules/
+outputs/
+profile*/
+.popo-cli-runtime/
+.playwright-proxy/
+fabric-profile*/

@@ -1,0 +1,225 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { config } from "./config.mjs";
+import {
+  collectFileBatch,
+  extractSealCodes,
+  isConfirmSubmitTrigger,
+  isFileLike,
+  isSealMention,
+  isSealTrigger,
+  isUrgentSealTrigger,
+  messageContainsAnyKey,
+  normalizeMessage,
+  sortBySealCodeOrder,
+} from "./messages.mjs";
+import { completionDedupeKey, completionMessage, processTrigger, processTriggerWithFileMessages, requestSubmit } from "./worker.mjs";
+import { hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent } from "./state.mjs";
+import { sendTeamImage, sendTeamText } from "./notify.mjs";
+import { downloadMessageFile } from "./downloader.mjs";
+
+const scheduledTriggers = new Set();
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = "";
+    req.on("data", (chunk) => (body += chunk.toString("utf8")));
+    req.on("end", () => resolve(body));
+    req.on("error", reject);
+  });
+}
+
+function messageFromPayload(payload) {
+  return payload.eventData || payload.message || payload.data?.message || payload.data || payload;
+}
+
+function appendLog(message, extra) {
+  const line = `${new Date().toISOString()} ${extra === undefined ? message : `${message} ${JSON.stringify(extra)}`}\n`;
+  const candidates = [
+    path.join(config.workspace, "work", "ae-webhook.log"),
+    path.join(process.cwd(), "work", "ae-webhook.log"),
+  ];
+  for (const file of candidates) {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, line, "utf8");
+      return;
+    } catch {
+      // Logging must never crash the webhook; try next path, then stderr.
+    }
+  }
+  try {
+    process.stderr.write(line);
+  } catch {
+    // ignore logging failures
+  }
+}
+
+function summarizeIncoming(payload, rawMessage) {
+  const message = rawMessage || {};
+  const sessionId = message.session_id || message.sessionId || message.nto || message.to || message.tid || "";
+  const text = String(message.notify || message.context || message.text || message.msg || message.content || message.fileInfo?.name || "");
+  return {
+    eventType: payload.eventType || payload.event_type || payload.data?.eventType || payload.eventData?.eventType || "",
+    uuid: message.uuid || message.msg_id || message.msgId || message.id || message.messageId || "",
+    sessionId,
+    msgType: message.msgType || message.msg_type || "",
+    from: message.from || message.nfrom || message.fromUid || message.senderUid || message.uid || "",
+    fileName: message.fileInfo?.name || message.quoteInfo?.fileName || "",
+    fileIdPresent: Boolean(message.fileInfo?.fileId || message.quoteInfo?.fileId || message.fileId),
+    textPreview: text.replace(/\s+/g, " ").slice(0, 120),
+  };
+}
+
+function isTargetGroup(message) {
+  const raw = message.raw || message;
+  const sessionId = raw.session_id || raw.sessionId || raw.nto || raw.to || raw.tid || "";
+  return !sessionId || String(sessionId) === String(config.groupTid);
+}
+
+async function quietSend(text) {
+  try {
+    await sendTeamText(text);
+    return true;
+  } catch (error) {
+    appendLog("SEND_FAILED", { error: error.message });
+    return false;
+  }
+}
+
+async function quietSendImage(imagePath) {
+  try {
+    await sendTeamImage(imagePath);
+  } catch (error) {
+    appendLog("SEND_IMAGE_FAILED", { imagePath, error: error.message });
+  }
+}
+
+async function cacheIncomingFile(message) {
+  try {
+    const filePath = await downloadMessageFile(message);
+    appendLog("FILE_CACHED", { messageId: message.id, filePath });
+  } catch (error) {
+    appendLog("FILE_CACHE_FAILED", { messageId: message.id, error: error.message });
+  }
+}
+
+function collectCachedBatch(anchor) {
+  const keys = extractSealCodes(anchor.raw || anchor);
+  const cached = recentMessagesFor(anchor);
+  const batch = collectFileBatch(anchor, [...cached, anchor]);
+  if (batch.length) return batch;
+  const sorted = cached.filter((message) => isFileLike(message.raw)).sort((a, b) => {
+    if (keys.length && !messageContainsAnyKey(a, keys)) return 1;
+    if (keys.length && !messageContainsAnyKey(b, keys)) return -1;
+    const distance = Math.abs(a.timetag - anchor.timetag) - Math.abs(b.timetag - anchor.timetag);
+    return distance || a.timetag - b.timetag;
+  }).filter((message) => !keys.length || messageContainsAnyKey(message, keys));
+  return sortBySealCodeOrder(sorted, keys);
+}
+
+function scheduleTrigger(anchor) {
+  scheduledTriggers.add(anchor.id);
+  setTimeout(async () => {
+    try {
+      const fileMessages = collectCachedBatch(anchor);
+      const result = fileMessages.length
+        ? await processTriggerWithFileMessages(anchor, fileMessages)
+        : await processTrigger(anchor);
+      if (!result.skipped) {
+        const dedupeKey = completionDedupeKey(result);
+        if (claimCompletion(result.triggerId, dedupeKey)) {
+          try {
+            const sent = await quietSend(completionMessage(result));
+            if (!sent) throw new Error("completion text send failed");
+            for (const draft of result.drafts || []) {
+              if (draft.screenshotPath) await quietSendImage(draft.screenshotPath);
+            }
+            markCompletionSent(result.triggerId, dedupeKey);
+            markHandled(anchor.id);
+          } catch (error) {
+            releaseCompletionClaim(dedupeKey);
+            throw error;
+          }
+        }
+      }
+    } catch (error) {
+      appendLog("TRIGGER_FAILED", { triggerId: anchor.id, error: error.stack || error.message });
+    } finally {
+      scheduledTriggers.delete(anchor.id);
+    }
+  }, 8000);
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method !== "POST") {
+    const requestUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    res.writeHead(200).end(requestUrl.searchParams.get("nonce") || "ok");
+    return;
+  }
+  try {
+    const payload = JSON.parse(await readBody(req));
+    const rawMessage = messageFromPayload(payload);
+    appendLog("REQUEST_RECEIVED", summarizeIncoming(payload, rawMessage));
+    const message = normalizeMessage(rawMessage);
+    if (!message.id) {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
+      return;
+    }
+    if (!isTargetGroup(message)) {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
+      return;
+    }
+    recordRecentMessage(message);
+    if (isFileLike(rawMessage)) {
+      void cacheIncomingFile(message);
+    }
+    if (isConfirmSubmitTrigger(rawMessage)) {
+      if (!hasHandled(message.id)) {
+        const result = await requestSubmit(message);
+        if (result.ok && claimSubmissionNotice(result.noticeKey)) {
+          const sent = await quietSend(result.message);
+          if (sent) markSubmissionNoticeSent(result.noticeKey);
+        }
+        if (result.ok) markHandled(message.id);
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (isSealMention(rawMessage) && !isUrgentSealTrigger(rawMessage) && claimTriggerAcknowledgement(message.id)) {
+      try {
+        await sendTeamText("稍等哦，当晚六点提交");
+        markTriggerAcknowledged(message.id);
+      } catch (error) {
+        releaseTriggerAcknowledgement(message.id);
+        appendLog("TRIGGER_ACK_FAILED", { triggerId: message.id, error: error.message });
+      }
+    }
+    if (!isSealTrigger(rawMessage)) {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
+      return;
+    }
+    if (!isUrgentSealTrigger(rawMessage)) {
+      queueSealTrigger(message, extractSealCodes(rawMessage));
+    }
+    if (!isUrgentSealTrigger(rawMessage)) {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, deferred: true }));
+      return;
+    }
+    if (!hasHandled(message.id) && !scheduledTriggers.has(message.id)) {
+      scheduleTrigger(message);
+    }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+  } catch (error) {
+    appendLog("REQUEST_FAILED", { error: error.stack || error.message });
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
+  }
+});
+
+const port = config.webhookPort;
+server.listen(port, () => {
+  console.log(`[ae-bot] webhook listening on http://127.0.0.1:${port}`);
+  console.log(`[ae-bot] appId=${config.popoApp.id || "(unset)"}`);
+});
+

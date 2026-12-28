@@ -1,0 +1,12 @@
+{
+  "name": "ae-seal-bot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "poll": "node src/poll.mjs",
+    "webhook": "node src/webhook.mjs",
+    "check": "node src/check.mjs",
+    "ws": "python src/popo_ws.py"
+  }
+}

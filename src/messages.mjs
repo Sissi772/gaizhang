@@ -1,0 +1,252 @@
+import { config } from "./config.mjs";
+import { spawn } from "node:child_process";
+import { unwrapFabric } from "./json.mjs";
+import { recentMessagesFor, recordRecentMessage } from "./state.mjs";
+
+function msgId(msg) {
+  return msg.uuid || msg.msg_id || msg.msgId || msg.id || msg.messageId;
+}
+
+function msgText(msg) {
+  return cleanSearchHighlight(String(
+    msg.notify ||
+    msg.context ||
+    msg.content ||
+    msg.text ||
+    msg.msg ||
+    msg.content ||
+    msg.fileInfo?.name ||
+    msg.quoteInfo?.fileName ||
+    ""
+  ));
+}
+
+function sender(msg) {
+  return msg.from || msg.nfrom || msg.fromUid || msg.senderUid || msg.uid || "";
+}
+
+function timeTag(msg) {
+  const numeric = Number(msg.timetag || msg.t_msg || msg.msgTime || msg.time || 0);
+  if (numeric) return numeric;
+  const parsed = Date.parse(String(msg.addtime || msg.createTime || ""));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function cleanSearchHighlight(text) {
+  return text.replace(/<\/?HLT>/g, "");
+}
+
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function isSealTrigger(msg) {
+  const command = commandTextAfterMention(msg);
+  return command !== null && command.includes("盖章") && extractSealCodes(msg).length > 0;
+}
+
+export function isSealMention(msg) {
+  const command = commandTextAfterMention(msg);
+  return command !== null && command.includes("盖章");
+}
+
+export function isUrgentSealTrigger(msg) {
+  const command = commandTextAfterMention(msg);
+  return command !== null && command.includes("加急盖章") && extractSealCodes(msg).length > 0;
+}
+
+export function isConfirmSubmitTrigger(msg) {
+  const command = commandTextAfterMention(msg);
+  return command !== null && /^(确认提交|提交)$/.test(command.trim());
+}
+
+export function extractSealCode(msg) {
+  return extractSealCodes(msg)[0] || null;
+}
+
+export function extractSealCodes(msg) {
+  const command = commandTextAfterMention(msg);
+  if (command === null || !command.includes("盖章")) return [];
+  const rest = command.replace(/加急盖章|盖章/g, " ");
+  return [...rest.matchAll(/(?:#|单号|编号|项目)?\s*([A-Za-z]?\d{4,}[A-Za-z0-9-]*)/g)]
+    .map((match) => match[1])
+    .filter((code) => code !== "111111")
+    .filter(Boolean);
+}
+
+function commandTextAfterMention(msg) {
+  const text = msgText(msg);
+  const mention = `@${config.botName}`;
+  // POPO may omit the space after an @ mention, e.g. "@盖章小能手盖章338918".
+  const trimmed = text.trim().replace(/[\u3000\s]+/g, " ");
+  const mentionPattern = new RegExp(`(^|[\\s\\u3000])${escapeRegExp(mention)}`);
+  const match = trimmed.match(mentionPattern);
+  if (match) {
+    return trimmed.slice(match.index + match[0].length).replace(/^[\s:：,，、-]*/, "").trim();
+  }
+  if (config.botUid && JSON.stringify(msg).includes(config.botUid)) return trimmed;
+  return null;
+}
+
+export function isFileLike(msg) {
+  const raw = JSON.stringify(msg);
+  return (
+    Number(msg.msg_type) === 171 ||
+    Number(msg.msgType) === 171 ||
+    msg.msgToken === "[文件]" ||
+    Boolean(msg.fileInfo?.fileId || msg.quoteInfo?.fileId) ||
+    /docs\.popo\.netease\.com|office\.netease\.com/i.test(raw)
+  );
+}
+
+export function messageContainsKey(message, key) {
+  if (!key) return true;
+  return JSON.stringify(message.raw || message).toLowerCase().includes(String(key).toLowerCase());
+}
+
+export function messageContainsAnyKey(message, keys) {
+  if (!keys?.length) return true;
+  return keys.some((key) => messageContainsKey(message, key));
+}
+
+export function sortBySealCodeOrder(messages, keys) {
+  if (!keys?.length) return messages;
+  const byId = new Map();
+  const ordered = [];
+  for (const key of keys) {
+    for (const message of messages) {
+      if (byId.has(message.id)) continue;
+      if (!messageContainsKey(message, key)) continue;
+      byId.set(message.id, message);
+      ordered.push(message);
+    }
+  }
+  for (const message of messages) {
+    if (!byId.has(message.id)) ordered.push(message);
+  }
+  return ordered;
+}
+
+export async function searchRecentSealTriggers() {
+  const messages = await searchPopoMessages("盖章");
+  return messages.filter((message) => isSealTrigger(message.raw || message));
+}
+
+export async function searchRecentConfirmTriggers() {
+  const messages = await searchPopoMessages("提交");
+  return messages.filter((message) => isConfirmSubmitTrigger(message.raw || message));
+}
+
+export async function searchNearbyFileMessages(anchor) {
+  const keys = extractSealCodes(anchor.raw || anchor);
+  const fetched = (await Promise.all(keys.map((key) => searchPopoMessages(key)))).flat();
+  const candidates = new Map();
+  for (const item of [...recentMessagesFor(anchor), ...fetched]) candidates.set(item.id, item);
+  // A global MPC search may surface prior-month files with the same code. Keep
+  // only files posted immediately around the trigger that requested the seal.
+  const found = [...candidates.values()].filter((item) => (
+    isFileLike(item.raw || item) &&
+    Math.abs(Number(item.timetag || 0) - Number(anchor.timetag || 0)) <= 10 * 60 * 1000
+  ));
+
+  const unique = new Map();
+  for (const item of found) {
+    if (!isFileLike(item.raw)) continue;
+    if (!messageContainsAnyKey(item, keys)) continue;
+    unique.set(item.id, item);
+  }
+  const sorted = [...unique.values()].sort((a, b) => {
+    const distance = Math.abs(a.timetag - anchor.timetag) - Math.abs(b.timetag - anchor.timetag);
+    return distance || a.timetag - b.timetag;
+  });
+  return sortBySealCodeOrder(sorted, keys);
+}
+
+async function searchPopoMessages(query) {
+  const payload = await invokePopoTool("popo_message_search", [
+    `query=${query}`,
+    "type=1",
+    "page=0",
+    "pageSize=100",
+    "msgType=0",
+  ]);
+  const result = unwrapFabric(payload);
+  const unique = new Map();
+  for (const row of result?.result_list || []) {
+    if (!isTargetGroup(row)) continue;
+    const message = normalizeMessage(row);
+    if (!message.id) continue;
+    unique.set(message.id, message);
+    recordRecentMessage(message);
+  }
+  return [...unique.values()];
+}
+
+function invokePopoTool(tool, params) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [config.fabricCliEntry, "call", "--tool", tool, ...params], {
+      cwd: config.workspace,
+      windowsHide: true,
+      env: process.env,
+    });
+    let stdout = "";
+    let stderr = "";
+    const timeout = setTimeout(() => child.kill(), 120000);
+    child.stdout.on("data", (chunk) => (stdout += chunk.toString("utf8")));
+    child.stderr.on("data", (chunk) => (stderr += chunk.toString("utf8")));
+    child.on("error", (error) => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timeout);
+      if (code !== 0) return reject(new Error(`popo-cli ${tool} exited ${code}: ${stderr || stdout}`));
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (error) {
+        reject(new Error(`popo-cli ${tool} returned invalid JSON: ${error.message}`));
+      }
+    });
+  });
+}
+
+export async function getContext(anchor) {
+  return recentMessagesFor(anchor).map(normalizeMessage);
+}
+
+export function normalizeMessage(msg) {
+  return {
+    id: msgId(msg),
+    text: msgText(msg),
+    sender: sender(msg),
+    timetag: timeTag(msg),
+    raw: msg,
+  };
+}
+
+export function collectFileBatch(anchor, context) {
+  const sorted = [...context].sort((a, b) => a.timetag - b.timetag);
+  const maxGapMs = 10 * 60 * 1000;
+  const keys = extractSealCodes(anchor.raw || anchor);
+  if (keys.length) {
+    const matched = sorted.filter((m) => (
+      m.id !== anchor.id &&
+      Math.abs(anchor.timetag - m.timetag) <= maxGapMs &&
+      isFileLike(m.raw) &&
+      messageContainsAnyKey(m, keys)
+    ));
+    return sortBySealCodeOrder(matched, keys);
+  }
+  return sorted
+    .filter((m) => m.id !== anchor.id && Math.abs(anchor.timetag - m.timetag) <= maxGapMs && isFileLike(m.raw))
+    .sort((a, b) => {
+      const distance = Math.abs(a.timetag - anchor.timetag) - Math.abs(b.timetag - anchor.timetag);
+      return distance || a.timetag - b.timetag;
+    });
+}
+
+function isTargetGroup(message) {
+  const raw = message.raw || message;
+  const sessionId = raw.session_id || raw.sessionId || raw.nto || raw.to || raw.tid || "";
+  return !sessionId || String(sessionId) === String(config.groupTid);
+}
