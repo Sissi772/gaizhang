@@ -9,14 +9,16 @@ import {
   isFileLike,
   isSealMention,
   isSealTrigger,
+  isUrgentSealRequest,
   isUrgentSealTrigger,
   messageContainsAnyKey,
   normalizeMessage,
   sortBySealCodeOrder,
 } from "./messages.mjs";
 import { completionDedupeKey, completionMessage, processTrigger, processTriggerWithFileMessages, requestSubmit } from "./worker.mjs";
-import { hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent } from "./state.mjs";
+import { activeSealRequests, hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent, claimSealRequestNotice, markSealRequestNoticeSent, releaseSealRequestNotice } from "./state.mjs";
 import { sendTeamImage, sendTeamText } from "./notify.mjs";
+import { attachFileToSealRequest, confirmSealRequestNotDuplicate, createSealRequest, findDuplicateConfirmationRequest, finalizeSealRequest, formatDuplicateFeedback, formatMissingFileFeedback, formatSealRequestFeedback, isDuplicateNegativeReply, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
 import { downloadMessageFile } from "./downloader.mjs";
 
 const scheduledTriggers = new Set();
@@ -88,6 +90,42 @@ async function quietSend(text) {
   }
 }
 
+async function sendSealRequestNoticeOnce(requestId, noticeType, text) {
+  if (!claimSealRequestNotice(requestId, noticeType)) return false;
+  try {
+    const sent = await quietSend(text);
+    if (!sent) throw new Error("seal request notice send failed");
+    markSealRequestNoticeSent(requestId, noticeType);
+    return true;
+  } catch (error) {
+    releaseSealRequestNotice(requestId, noticeType);
+    throw error;
+  }
+}
+
+async function handleSealRequestCompletion(event) {
+  if (event.type === "duplicate") {
+    await sendSealRequestNoticeOnce(event.request.id, "duplicate", formatDuplicateFeedback());
+    return;
+  }
+  if (event.type !== "recorded" || !event.request) return;
+  if (!event.request.files?.length) {
+    await sendSealRequestNoticeOnce(event.request.id, "missing-file", formatMissingFileFeedback());
+  }
+  const result = event.result || {};
+  await sendSealRequestNoticeOnce(
+    event.request.id,
+    "recorded",
+    formatSealRequestFeedback({ rows: event.rows || [], dryRun: Boolean(result.dryRun), disabled: Boolean(result.disabled) }),
+  );
+}
+
+function scheduleSealRegistration(anchor) {
+  const request = createSealRequest(anchor);
+  if (request.status === "recorded" || request.status === "disabled") return request;
+  scheduleSealRequest(request, { onComplete: handleSealRequestCompletion });
+  return request;
+}
 async function quietSendImage(imagePath) {
   try {
     await sendTeamImage(imagePath);
@@ -173,7 +211,33 @@ const server = http.createServer(async (req, res) => {
     }
     recordRecentMessage(message);
     if (isFileLike(rawMessage)) {
+      attachFileToSealRequest(message);
       void cacheIncomingFile(message);
+    }
+    if (isDuplicateNegativeReply(rawMessage)) {
+      const duplicateRequest = findDuplicateConfirmationRequest(message);
+      if (duplicateRequest) {
+        void confirmSealRequestNotDuplicate(duplicateRequest.id, handleSealRequestCompletion).catch((error) => {
+          appendLog("SEAL_DUPLICATE_CONFIRM_FAILED", { requestId: duplicateRequest.id, error: error.stack || error.message });
+        });
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, duplicateConfirmed: true }));
+        return;
+      }
+    }
+    if (isSealMention(rawMessage)) {
+      if (isUrgentSealRequest(rawMessage)) {
+        if (claimTriggerAcknowledgement(message.id)) {
+          try {
+            await sendTeamText("加急盖章请直接联系李卓军");
+            markTriggerAcknowledged(message.id);
+          } catch (error) {
+            releaseTriggerAcknowledgement(message.id);
+            appendLog("URGENT_SEAL_NOTICE_FAILED", { triggerId: message.id, error: error.message });
+          }
+        }
+      } else {
+        scheduleSealRegistration(message);
+      }
     }
     if (isConfirmSubmitTrigger(rawMessage)) {
       if (!hasHandled(message.id)) {
@@ -187,7 +251,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
       return;
     }
-    if (isSealMention(rawMessage) && !isUrgentSealTrigger(rawMessage) && claimTriggerAcknowledgement(message.id)) {
+    if (isSealTrigger(rawMessage) && !isUrgentSealTrigger(rawMessage) && claimTriggerAcknowledgement(message.id)) {
       try {
         await sendTeamText("稍等哦，当晚六点提交");
         markTriggerAcknowledged(message.id);
@@ -217,9 +281,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion });
+
 const port = config.webhookPort;
 server.listen(port, () => {
   console.log(`[ae-bot] webhook listening on http://127.0.0.1:${port}`);
   console.log(`[ae-bot] appId=${config.popoApp.id || "(unset)"}`);
 });
-

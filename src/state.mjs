@@ -1,11 +1,14 @@
 import fs from "node:fs";
-import { resolveWorkspace } from "./config.mjs";
+import path from "node:path";
+import { config, resolveWorkspace } from "./config.mjs";
 
-const statePath = resolveWorkspace("work", "ae_bot_state.json");
+const statePath = config.sealRequestStatePath
+  ? path.resolve(config.sealRequestStatePath)
+  : resolveWorkspace("work", "ae_bot_state.json");
 
 export function readState() {
   if (!fs.existsSync(statePath)) {
-    return { processedTriggerIds: [], startedTriggerIds: [], startNoticeSentKeys: [], acknowledgedTriggerIds: [], handledMessageIds: [], batches: [], pendingDrafts: [], recentMessages: [], queuedSealTriggers: [], completionSentTriggerIds: [], completionSentKeys: [], submissionNoticeKeys: [] };
+    return { processedTriggerIds: [], startedTriggerIds: [], startNoticeSentKeys: [], acknowledgedTriggerIds: [], handledMessageIds: [], batches: [], pendingDrafts: [], recentMessages: [], queuedSealTriggers: [], completionSentTriggerIds: [], completionSentKeys: [], submissionNoticeKeys: [], sealRequests: [] };
   }
   const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
   state.processedTriggerIds ||= [];
@@ -20,6 +23,7 @@ export function readState() {
   state.completionSentTriggerIds ||= [];
   state.completionSentKeys ||= [];
   state.submissionNoticeKeys ||= [];
+  state.sealRequests ||= [];
   return state;
 }
 
@@ -308,6 +312,8 @@ export function recordRecentMessage(message) {
     id: message.id,
     text: message.text || "",
     sender: message.sender || "",
+    senderName: message.senderName || "",
+    sessionId: message.sessionId || "",
     timetag: Number(message.timetag || Date.now()),
     raw: message.raw || {},
   });
@@ -319,6 +325,65 @@ export function recordRecentMessage(message) {
   writeState(state);
 }
 
+export function upsertSealRequest(request) {
+  const state = readState();
+  const index = state.sealRequests.findIndex((item) => item.id === request.id);
+  if (index < 0) state.sealRequests.push({ ...request });
+  else state.sealRequests[index] = { ...state.sealRequests[index], ...request };
+  state.sealRequests = state.sealRequests.filter((item) => item?.id).slice(-500);
+  writeState(state);
+  return state.sealRequests.find((item) => item.id === request.id);
+}
+
+export function getSealRequest(id) {
+  return readState().sealRequests.find((item) => item.id === id) || null;
+}
+
+export function activeSealRequests(now = Date.now()) {
+  return readState().sealRequests.filter((item) => (
+    item.status === "waiting_files" || item.status === "waiting_duplicate_confirmation"
+  ) && Number(item.deadlineAt || 0) >= now - 10 * 60 * 1000);
+}
+
+export function updateSealRequest(id, updates) {
+  const state = readState();
+  const item = state.sealRequests.find((request) => request.id === id);
+  if (!item) return null;
+  Object.assign(item, updates);
+  writeState(state);
+  return item;
+}
+
+export function claimSealRequestRecord(id) {
+  const request = getSealRequest(id);
+  if (!request || request.recordedAt || request.status === "recorded") return false;
+  return claimFileLock("seal-request-record", id);
+}
+
+export function releaseSealRequestRecord(id) {
+  releaseFileLock("seal-request-record", id);
+}
+
+export function claimSealRequestNotice(id, noticeType) {
+  const request = getSealRequest(id);
+  if (!request) return false;
+  const key = `${id}:${noticeType}`;
+  if (request.notices?.[noticeType]) return false;
+  return claimFileLock("seal-request-notice", key);
+}
+
+export function markSealRequestNoticeSent(id, noticeType) {
+  const state = readState();
+  const request = state.sealRequests.find((item) => item.id === id);
+  if (!request) return;
+  request.notices ||= {};
+  request.notices[noticeType] = new Date().toISOString();
+  writeState(state);
+}
+
+export function releaseSealRequestNotice(id, noticeType) {
+  releaseFileLock("seal-request-notice", `${id}:${noticeType}`);
+}
 export function recentMessagesFor(anchor, windowMs = 10 * 60 * 1000) {
   return readState().recentMessages.filter((item) => {
     if (!item?.id || item.id === anchor.id) return false;
@@ -334,6 +399,8 @@ export function queueSealTrigger(message, codes = []) {
     id: message.id,
     text: message.text || "",
     sender: message.sender || "",
+    senderName: message.senderName || "",
+    sessionId: message.sessionId || "",
     timetag: Number(message.timetag || Date.now()),
     codes: [...new Set(codes.filter(Boolean))],
     raw: message.raw || {},
