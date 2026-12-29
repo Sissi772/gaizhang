@@ -174,3 +174,15 @@ test('recovery isolates sender, session, time window and consecutive requests', 
   ], 4500);
   assert.deepEqual(files.map(item => item.messageId), ['ok']);
 });
+
+test('group history fallback selects only an adjacent real upload by the requester', async () => {
+  const { previousGroupFiles } = await import('./sealRequest.mjs');
+  const request = { id: 'anchor', triggerTime: 200000, groupId: 'test', sender: 'sales-1' };
+  const file = { session_id: 'test', nfrom: 'sales-1', t_msg: 199000, msg_type: 171, content: '江娱报价单.doc', msg_id: 'doc' };
+  const text = { ...file, msg_type: 1, t_msg: 199500, msg_id: 'text' };
+  assert.equal(previousGroupFiles(request, [text, file]).length, 0);
+  assert.equal(previousGroupFiles(request, [file, {...text, nfrom: 'sales-2'}]).length, 0);
+  assert.equal(previousGroupFiles(request, [{...file, nfrom: 'sales-2'}]).length, 0);
+  assert.equal(previousGroupFiles(request, [{...file, t_msg: 1}]).length, 0);
+  assert.equal(previousGroupFiles(request, [file, {...text, session_id: 'other'}])[0].name, '江娱报价单.doc');
+});

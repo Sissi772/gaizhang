@@ -19,7 +19,7 @@ import {
 import { completionDedupeKey, completionMessage, processTrigger, processTriggerWithFileMessages, requestSubmit } from "./worker.mjs";
 import { hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent, claimSealRequestNotice, markSealRequestNoticeSent, releaseSealRequestNotice } from "./state.mjs";
 import { sendTeamImage, sendTeamText } from "./notify.mjs";
-import { attachFileToSealRequest, confirmSealRequestNotDuplicate, createSealRequest, findDuplicateConfirmationRequest, finalizeSealRequest, formatDuplicateFeedback, formatMissingFileFeedback, formatSealRequestFeedback, isDuplicateNegativeReply, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
+import { takePreviousFiles, attachFileToSealRequest, confirmSealRequestNotDuplicate, createSealRequest, findDuplicateConfirmationRequest, finalizeSealRequest, formatDuplicateFeedback, formatMissingFileFeedback, formatSealRequestFeedback, isDuplicateNegativeReply, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
 import { downloadMessageFile } from "./downloader.mjs";
 
 const scheduledTriggers = new Set();
@@ -77,6 +77,7 @@ function summarizeIncoming(payload, rawMessage) {
 
 async function handleRegistrationMessage(message) {
   const raw = message.raw;
+  const previous = takePreviousFiles(message);
   if (isDuplicateNegativeReply(raw)) {
     const pending = findDuplicateConfirmationRequest(message);
     if (pending) {
@@ -93,7 +94,7 @@ async function handleRegistrationMessage(message) {
   }
   if (!command.includes("加急")) {
     // createSealRequest collects attachments on the command itself.
-    scheduleSealRegistration(message, command);
+    scheduleSealRegistration(message, command, previous);
     return;
   }
   if (!claimTriggerAcknowledgement(message.id)) return;
@@ -161,8 +162,8 @@ async function handleSealRequestCompletion(event) {
   );
 }
 
-function scheduleSealRegistration(anchor, command) {
-  const request = createSealRequest(anchor, command);
+function scheduleSealRegistration(anchor, command, previous) {
+  const request = createSealRequest(anchor, command, previous);
   if (request.status !== "waiting_files") return request;
   scheduleSealRequest(request, { onComplete: handleSealRequestCompletion });
   return request;

@@ -6,6 +6,7 @@ import {
   activeSealRequests,
   claimSealRequestRecord,
   getSealRequest,
+  readState,
   releaseSealRequestRecord,
   updateSealRequest,
   upsertSealRequest,
@@ -51,7 +52,49 @@ function registrationFiles(raw) {
   return files;
 }
 
-export function createSealRequest(anchor, command = registrationCommand(anchor) ?? "") {
+// Only an unclaimed file can be the immediate predecessor. A group has one
+// timeline across all participants, while each DM has its own timeline.
+const previousFiles = new Map();
+
+function conversationKey(message) {
+  return message.isPrivate ? `dm:${message.sender}` : `group:${message.sessionId}`;
+}
+
+function directFiles(message) {
+  const raw = message.raw || message;
+  const files = registrationFiles({ ...raw, quoteInfo: null, quoteInfos: [] });
+  return files.filter(file => file.name && file.name !== "未命名文件").map((file, index) => ({
+    ...file, messageId: message.id, sender: message.sender, timetag: message.timetag, index,
+  }));
+}
+
+export function takePreviousFiles(message) {
+  const key = conversationKey(message);
+  const previous = previousFiles.get(key);
+  previousFiles.delete(key);
+  if (!previous || !message.sender || previous.sender !== message.sender ||
+      (message.timetag && previous.timetag > message.timetag)) return [];
+  return previous.files;
+}
+
+function rememberPreviousFile(message) {
+  const files = directFiles(message);
+  if (!files.length || !message.sender) return;
+  if (previousFiles.size >= 500) previousFiles.delete(previousFiles.keys().next().value);
+  previousFiles.set(conversationKey(message), { sender: message.sender, timetag: message.timetag, files });
+}
+
+function unusedPreviousFiles(request, files) {
+  if (!files.length) return [];
+  const previous = files[0];
+  const used = readState().sealRequests.some(other => other.id !== request.id &&
+    Boolean(other.isPrivate) === request.isPrivate && other.groupId === request.groupId &&
+    other.sender === request.sender && other.files?.some(file => file.messageId === previous.messageId ||
+      (previous.timetag && file.timetag === previous.timetag && file.name === previous.name)));
+  return used ? [] : files;
+}
+
+export function createSealRequest(anchor, command = registrationCommand(anchor) ?? "", previous = []) {
   const existing = getSealRequest(anchor.id);
   if (existing) return existing;
   const deadlineAt = Date.now() + config.sealRequestTimeoutMs;
@@ -78,7 +121,7 @@ export function createSealRequest(anchor, command = registrationCommand(anchor) 
   };
   if (anchor.isPrivate && anchor.timetag) {
     for (const item of earlyPrivateFiles.values()) {
-      if (item.sender !== request.sender || item.timetag < request.triggerTime ||
+      if (item.sender !== request.sender || item.timetag <= request.triggerTime ||
           item.timetag > request.triggerTime + config.sealRequestTimeoutMs) continue;
       for (const file of item.files) {
         if (file.fileId && request.files.some(existing => existing.fileId === file.fileId)) continue;
@@ -86,6 +129,13 @@ export function createSealRequest(anchor, command = registrationCommand(anchor) 
           messageId: item.id, index: request.files.length });
       }
       earlyPrivateFiles.delete(item.id);
+    }
+  }
+  if (!request.files.length) {
+    const fallback = unusedPreviousFiles(request, previous);
+    if (fallback.length) {
+      request.previousFiles = fallback;
+      earlyPrivateFiles.delete(fallback[0].messageId);
     }
   }
   upsertSealRequest(request);
@@ -109,6 +159,7 @@ export function attachFileToSealRequest(message) {
   ));
   const request = candidates.sort((a, b) => Number(b.createdAtMs || Date.parse(b.createdAt) || 0) - Number(a.createdAtMs || Date.parse(a.createdAt) || 0))[0];
   if (!request) {
+    rememberPreviousFile(message);
     if (message.isPrivate) rememberPrivateFile(message);
     return null;
   }
@@ -125,7 +176,7 @@ export function attachFileToSealRequest(message) {
       index,
     });
   }
-  return updateSealRequest(request.id, { files: [...existing.values()] });
+  return updateSealRequest(request.id, { files: [...existing.values()], previousFiles: [] });
 }
 
 export function scheduleSealRequest(request, { onComplete } = {}) {
@@ -166,7 +217,10 @@ export async function finalizeSealRequest(requestId, { force = false, onComplete
   if (!claimSealRequestRecord(requestId)) return getSealRequest(requestId);
   try {
     await recoverMissingFiles(getSealRequest(requestId));
-    const current = getSealRequest(requestId);
+    let current = getSealRequest(requestId);
+    if (!current.files.length && current.previousFiles?.length) {
+      current = updateSealRequest(requestId, { files: current.previousFiles, previousFiles: [] });
+    }
     const rows = await buildSealRows(current);
     const duplicates = duplicateRows(rows);
     if (duplicates.length && current.duplicateDecision !== "否") {
@@ -197,7 +251,7 @@ export async function finalizeSealRequest(requestId, { force = false, onComplete
 }
 
 // Some SDKs only deliver @ events. Only query the configured registration
-// group and only within the requesting user's original attachment window.
+// group. Check the prior message only when the attachment window is empty.
 async function recoverMissingFiles(request) {
   // Fabric searches the operator's own conversations, not the bot's DMs.
   if (request.isPrivate || process.env.SEAL_FILE_LOOKUP !== "true" || request.files.length || !request.sender ||
@@ -216,14 +270,38 @@ async function recoverMissingFiles(request) {
       console.warn(`[ae-bot] incomplete file lookup for ${request.id}`);
       return;
     }
-    const files = collectRecoveredFiles(request, result.result_list, end);
+    let files = collectRecoveredFiles(request, result.result_list, end);
+    if (!files.length && !request.previousFiles?.length && !getSealRequest(request.id).files.length) {
+      // Search separately so a busy preceding interval cannot truncate the
+      // original post-command search. Keep other senders in the timeline.
+      const earlier = await invokePopoTool("popo_message_search", [
+        "type=1", "page=0", "pageSize=100", "msgType=0",
+        `sessionList=${JSON.stringify([String(request.groupId)])}`,
+        `timeStart=${start - config.sealRequestTimeoutMs - 1}`, `timeEnd=${start + 1}`,
+      ], 10000);
+      const history = unwrapFabric(earlier);
+      if (Array.isArray(history?.result_list) && !Number(history.has_more)) {
+        files = unusedPreviousFiles(request, previousGroupFiles(request, history.result_list));
+      }
+    }
     if (files.length && !getSealRequest(request.id).files.length) {
-      updateSealRequest(request.id, { files });
+      updateSealRequest(request.id, { files, previousFiles: [] });
       console.info(`[ae-bot] recovered ${files.length} file(s) for ${request.id}`);
     }
   } catch {
     console.warn(`[ae-bot] file lookup failed for ${request.id}`);
   }
+}
+
+export function previousGroupFiles(request, rows) {
+  const previous = rows.map(normalizeMessage)
+    .filter(item => String(item.sessionId) === String(request.groupId) && item.id !== request.id &&
+      item.timetag >= request.triggerTime - config.sealRequestTimeoutMs && item.timetag < request.triggerTime)
+    .sort((a, b) => b.timetag - a.timetag);
+  const item = previous[0];
+  if (!item?.id || item.sender !== request.sender || item.timetag === previous[1]?.timetag) return [];
+  if (isSealMention(item.raw)) return [];
+  return directFiles(item);
 }
 
 export function collectRecoveredFiles(request, rows, end) {

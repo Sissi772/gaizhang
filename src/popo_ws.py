@@ -170,7 +170,8 @@ def forward_private(event):
         "fileInfo", "fileName", "fileInfos", "files", "attachments", "quoteInfo", "quoteInfos"
     ))
     if not (has_file or text.startswith("盖章小助手") or re.fullmatch(r"(不是|没有|否)\s*[。.!！]?", text)):
-        return
+        # Advance the DM timeline without forwarding the chat body.
+        payload["eventData"] = {key: data[key] for key in ("uuid", "from", "timetag")}
     payload["channel"] = "private"
     forward_payload(payload)
 

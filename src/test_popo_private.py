@@ -42,6 +42,9 @@ class PrivateBridgeTest(unittest.TestCase):
 
     def test_isolation(self):
         bridge.forward_private(event("普通聊天", msg_type=1))
+        marker = self.sent.pop()
+        self.assertEqual(marker["channel"], "private")
+        self.assertEqual(set(marker["eventData"]), {"uuid", "from", "timetag"})
         with patch.object(bridge, "PRIVATE_ENABLED", False):
             bridge.forward_private(event("盖章小助手", msg_type=1))
         bridge.forward(event("盖章小助手", msg_type=1, session_id="unknown"))
