@@ -77,7 +77,12 @@ function summarizeIncoming(payload, rawMessage) {
 function isTargetGroup(message) {
   const raw = message.raw || message;
   const sessionId = raw.session_id || raw.sessionId || raw.nto || raw.to || raw.tid || "";
-  return !sessionId || String(sessionId) === String(config.groupTid);
+  if (!sessionId) return true;
+  const targets = new Set([
+    String(config.groupTid),
+    ...config.sealGroupTids.map((value) => String(value)),
+  ]);
+  return targets.has(String(sessionId));
 }
 
 async function quietSend(text) {

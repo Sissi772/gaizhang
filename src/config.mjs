@@ -25,6 +25,10 @@ export const config = {
   workspace: process.env.WORKSPACE || projectRoot,
   groupName: process.env.POPO_GROUP_NAME || "海外AE",
   groupTid: process.env.POPO_GROUP_TID || "8232468",
+  sealGroupTids: String(process.env.POPO_SEAL_GROUP_TID || "")
+    .split(/[,，\s]+/)
+    .map((value) => value.trim())
+    .filter(Boolean),
   botName: process.env.POPO_BOT_NAME || "盖章小能手",
   botUid: process.env.POPO_BOT_UID || "",
   profileDir: process.env.POPO_PROFILE_DIR || "profile",
