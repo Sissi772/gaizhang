@@ -139,3 +139,50 @@ test('file name parser keeps the original extension separately', () => {
 after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
 
 
+
+test('document type alone does not become a customer', async () => {
+  const request = createSealRequest(message('type-only', '@盖章小能手 帮我给杨巨成的报价单盖章'));
+  const [event] = await finalize(request.id);
+  assert.equal(event.rows[0].overview, '未识别客户-报价单');
+});
+
+test('type 171 with name in context attaches to its sender', async () => {
+  const request = createSealRequest(message('doc', '@盖章小能手 帮我给杨巨成的报价单盖章'));
+  attachFileToSealRequest(message('doc-file', '', { msgType: 171, context: '江娱报价单.doc' }));
+  const [event] = await finalize(request.id);
+  assert.equal(event.rows[0].overview, '江娱-报价单');
+  assert.equal(event.rows[0].sales, '杨巨成');
+  assert.equal(event.request.files.length, 1);
+});
+
+test('a filename in plain text can supply the customer without claiming upload', async () => {
+  const request = createSealRequest(message('name-hint', '@盖章小能手 帮我给杨巨成的报价单盖章 江娱报价单.doc'));
+  const [event] = await finalize(request.id);
+  assert.equal(event.rows[0].overview, '江娱-报价单');
+  assert.equal(event.request.files.length, 0);
+});
+
+test('recovery isolates sender, session, time window and consecutive requests', async () => {
+  const { collectRecoveredFiles } = await import('./sealRequest.mjs');
+  const request = { triggerTime: 1000, groupId: 'test', sender: 'sales-1' };
+  const file = { session_id: 'test', nfrom: 'sales-1', t_msg: 2000, msg_type: 171, content: '江娱报价单.doc', msg_id: 'ok' };
+  const files = collectRecoveredFiles(request, [
+    file, file, { ...file, msg_id: 'other', nfrom: 'sales-2' }, { ...file, msg_id: 'group', session_id: 'other' },
+    { ...file, msg_id: 'old', t_msg: 999 }, { ...file, msg_id: 'later', t_msg: 5000 },
+    { ...file, msg_id: 'command', t_msg: 3000, msg_type: 1, content: '@盖章小能手 盖章' },
+    { ...file, msg_id: 'next', t_msg: 4000 },
+  ], 4500);
+  assert.deepEqual(files.map(item => item.messageId), ['ok']);
+});
+
+test('group history fallback selects only an adjacent real upload by the requester', async () => {
+  const { previousGroupFiles } = await import('./sealRequest.mjs');
+  const request = { id: 'anchor', triggerTime: 200000, groupId: 'test', sender: 'sales-1' };
+  const file = { session_id: 'test', nfrom: 'sales-1', t_msg: 199000, msg_type: 171, content: '江娱报价单.doc', msg_id: 'doc' };
+  const text = { ...file, msg_type: 1, t_msg: 199500, msg_id: 'text' };
+  assert.equal(previousGroupFiles(request, [text, file]).length, 0);
+  assert.equal(previousGroupFiles(request, [file, {...text, nfrom: 'sales-2'}]).length, 0);
+  assert.equal(previousGroupFiles(request, [{...file, nfrom: 'sales-2'}]).length, 0);
+  assert.equal(previousGroupFiles(request, [{...file, t_msg: 1}]).length, 0);
+  assert.equal(previousGroupFiles(request, [file, {...text, session_id: 'other'}])[0].name, '江娱报价单.doc');
+});

@@ -1,7 +1,6 @@
 """POPO long-connection bridge for the AE seal bot.
 
-The SDK receives group @bot events; this process forwards only the configured
-group to the existing Node receiver, which owns the business workflow.
+Forward configured groups and opt-in private registration events to Node.
 """
 
 import json
@@ -39,11 +38,15 @@ def load_dotenv():
 load_dotenv()
 
 GROUP_TID = os.getenv("POPO_GROUP_TID", "8232468")
+SEAL_GROUPS = re.split(r"[,，\s]+", os.getenv("POPO_SEAL_GROUP_TID", ""))
+ALLOWED_GROUPS = {GROUP_TID, *SEAL_GROUPS} - {""}
 FORWARD_URL = os.getenv("AE_WS_FORWARD_URL", "http://127.0.0.1:8797")
 APP_KEY = os.getenv("POPO_APP_KEY", "")
 APP_SECRET = os.getenv("POPO_APP_SECRET", "")
 AES_KEY = os.getenv("POPO_AES_KEY", "")
 RECEIVE_ALL_MESSAGES = os.getenv("POPO_RECEIVE_ALL_MESSAGES", "true").strip().lower() in {"1", "true", "yes", "on"}
+PRIVATE_ENABLED = (os.getenv("POPO_PRIVATE_SEAL_ENABLED", "").strip().lower() == "true"
+                   and os.getenv("SEAL_TABLE_ENABLED", "").strip().lower() == "true")
 PENDING_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "work", "ws-pending")
 
 
@@ -55,7 +58,7 @@ def as_payload(event):
             "msgType": data.msg_type,
             "uuid": data.uuid,
             "from": data.from_,
-            "to": data.to,
+            "to": getattr(data, "to", ""),
             "notify": getattr(data, "notify", ""),
             "context": getattr(data, "context", ""),
             "content": getattr(data, "content", ""),
@@ -69,6 +72,8 @@ def as_payload(event):
             "quoteInfo": getattr(data, "quote_info", None),
             "quoteInfos": getattr(data, "quote_infos", []),
             "fileInfo": getattr(data, "file_info", None),
+            "fileName": getattr(data, "file_name", ""),
+            "fileId": getattr(data, "file_id", ""),
             "fileInfos": getattr(data, "file_infos", []),
             "files": getattr(data, "files", []),
             "attachments": getattr(data, "attachments", []),
@@ -148,11 +153,41 @@ def forward(event):
         f"uuid={data.uuid} session={group_id} msg_type={data.msg_type}",
         flush=True,
     )
-    if group_id != str(GROUP_TID):
+    if group_id not in ALLOWED_GROUPS:
         print(f"[ae-ws] ignored non-target group {group_id}", flush=True)
         return
-    payload_obj = as_payload(event)
-    payload = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    forward_payload(as_payload(event))
+
+
+def forward_private(event):
+    if not PRIVATE_ENABLED:
+        return
+    payload = as_payload(event)
+    data = payload["eventData"]
+    # Do not queue unrelated conversations on disk if the receiver is down.
+    text = str(data["text"] or data["content"] or data["context"] or data["notify"] or "").strip()
+    has_file = str(getattr(data["msgType"], "value", data["msgType"])) == "171" or any(data[field] for field in (
+        "fileInfo", "fileName", "fileInfos", "files", "attachments", "quoteInfo", "quoteInfos"
+    ))
+    if not (has_file or text.startswith("盖章小助手") or re.fullmatch(r"(不是|没有|否)\s*[。.!！]?", text)):
+        # Advance the DM timeline without forwarding the chat body.
+        payload["eventData"] = {key: data[key] for key in ("uuid", "from", "timetag")}
+    payload["channel"] = "private"
+    forward_payload(payload)
+
+
+def sdk_json(value):
+    if hasattr(value, "model_dump"):
+        return value.model_dump(by_alias=True, mode="json")
+    if hasattr(value, "value"):
+        return value.value
+    if hasattr(value, "__dict__"):
+        return {key: item for key, item in vars(value).items() if not key.startswith("_")}
+    raise TypeError(f"Unsupported SDK field: {type(value).__name__}")
+
+
+def forward_payload(payload_obj):
+    payload = json.dumps(payload_obj, ensure_ascii=False, default=sdk_json).encode("utf-8")
     for attempt in range(1, 4):
         try:
             post_payload(payload)
@@ -160,7 +195,7 @@ def forward(event):
         except Exception as exc:
             if attempt == 3:
                 print(f"[ae-ws] forward failed after {attempt} attempts: {exc}", file=sys.stderr, flush=True)
-                spool_payload(payload_obj)
+                spool_payload(json.loads(payload))
             else:
                 print(f"[ae-ws] forward retry {attempt}/2: {exc}", file=sys.stderr, flush=True)
                 time.sleep(attempt)
@@ -189,7 +224,27 @@ def register_message_handler(dispatcher):
     return "on_group_at_message"
 
 
+def register_private_handler(dispatcher):
+    for name in ("on_p2p_message", "on_single_message", "on_private_message", "on_direct_message",
+                 "on_p2p_message_received", "on_single_chat_message", "on_personal_message",
+                 "on_p2p_msg", "on_single_msg", "on_private_msg"):
+        handler = getattr(dispatcher, name, None)
+        if callable(handler):
+            try:
+                handler(forward_private)
+            except (TypeError, NotImplementedError):
+                continue
+            print(f"[ae-ws] private callback registered: {name}", flush=True)
+            return name
+    available = sorted(name for name in dir(dispatcher) if name.startswith("on_"))
+    print(f"[ae-ws] private callback unavailable. SDK callbacks: {available}", file=sys.stderr, flush=True)
+    return None
+
+
 def main():
+    if "--check-private" in sys.argv:
+        # No token requests or live connections during SDK inspection.
+        raise SystemExit(0 if register_private_handler(EventDispatcher()) else 1)
     missing = [name for name, value in {
         "POPO_APP_KEY": APP_KEY,
         "POPO_APP_SECRET": APP_SECRET,
@@ -201,7 +256,9 @@ def main():
     threading.Thread(target=replay_loop, daemon=True).start()
     dispatcher = EventDispatcher()
     register_message_handler(dispatcher)
-    print(f"[ae-ws] listening for group {GROUP_TID}; forwarding to {FORWARD_URL}", flush=True)
+    if PRIVATE_ENABLED:
+        register_private_handler(dispatcher)
+    print(f"[ae-ws] listening for groups {sorted(ALLOWED_GROUPS)}; forwarding to {FORWARD_URL}", flush=True)
     # The SDK normally reconnects by itself, but a terminal client exit or an
     # unexpected SDK exception must not silently disable the subscription.
     delay = 2

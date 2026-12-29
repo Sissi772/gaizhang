@@ -25,6 +25,7 @@ export const config = {
   workspace: process.env.WORKSPACE || projectRoot,
   groupName: process.env.POPO_GROUP_NAME || "海外AE",
   groupTid: process.env.POPO_GROUP_TID || "8232468",
+  privateSealEnabled: String(process.env.POPO_PRIVATE_SEAL_ENABLED || "false").trim().toLowerCase() === "true",
   sealGroupTids: String(process.env.POPO_SEAL_GROUP_TID || "")
     .split(/[,，\s]+/)
     .map((value) => value.trim())
