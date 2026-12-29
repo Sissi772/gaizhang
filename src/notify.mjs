@@ -5,8 +5,8 @@ import { config, resolveWorkspace } from "./config.mjs";
 
 const tokenCachePath = resolveWorkspace("work", "robot-token.json");
 
-export async function sendTeamText(text) {
-  return sendViaRobotHttp(text);
+export async function sendTeamText(text, receiver) {
+  return sendViaRobotHttp(text, receiver);
 }
 
 export async function sendTeamImage(imagePath) {
@@ -27,9 +27,9 @@ export async function sendTeamFile(filePath) {
   });
 }
 
-async function sendViaRobotHttp(text) {
+async function sendViaRobotHttp(text, receiver) {
   return sendRobotPayload({
-    receiver: config.groupTid,
+    receiver: receiver || config.groupTid,
     msgType: "text",
     message: {
       content: text,

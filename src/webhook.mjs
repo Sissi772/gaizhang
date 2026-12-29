@@ -90,10 +90,20 @@ async function quietSend(text) {
   }
 }
 
-async function sendSealRequestNoticeOnce(requestId, noticeType, text) {
+async function quietSendTo(text, receiver) {
+  try {
+    await sendTeamText(text, receiver);
+    return true;
+  } catch (error) {
+    appendLog("SEND_FAILED", { receiver, error: error.message });
+    return false;
+  }
+}
+
+async function sendSealRequestNoticeOnce(requestId, noticeType, text, receiver) {
   if (!claimSealRequestNotice(requestId, noticeType)) return false;
   try {
-    const sent = await quietSend(text);
+    const sent = await quietSendTo(text, receiver);
     if (!sent) throw new Error("seal request notice send failed");
     markSealRequestNoticeSent(requestId, noticeType);
     return true;
@@ -105,18 +115,19 @@ async function sendSealRequestNoticeOnce(requestId, noticeType, text) {
 
 async function handleSealRequestCompletion(event) {
   if (event.type === "duplicate") {
-    await sendSealRequestNoticeOnce(event.request.id, "duplicate", formatDuplicateFeedback());
+    await sendSealRequestNoticeOnce(event.request.id, "duplicate", formatDuplicateFeedback(), event.request.groupId);
     return;
   }
   if (event.type !== "recorded" || !event.request) return;
   if (!event.request.files?.length) {
-    await sendSealRequestNoticeOnce(event.request.id, "missing-file", formatMissingFileFeedback());
+    await sendSealRequestNoticeOnce(event.request.id, "missing-file", formatMissingFileFeedback(), event.request.groupId);
   }
   const result = event.result || {};
   await sendSealRequestNoticeOnce(
     event.request.id,
     "recorded",
     formatSealRequestFeedback({ rows: event.rows || [], dryRun: Boolean(result.dryRun), disabled: Boolean(result.disabled) }),
+    event.request.groupId,
   );
 }
 
