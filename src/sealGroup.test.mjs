@@ -12,7 +12,7 @@ test('registration group receives its preview, OA and unrelated groups remain is
   Object.assign(process.env, {
     WORKSPACE: workspace, SEAL_REQUEST_STATE_PATH: path.join(workspace, 'state.json'),
     POPO_GROUP_TID: 'oa', POPO_SEAL_GROUP_TID: 'test', SEAL_TABLE_ENABLED: 'true',
-    SEAL_TABLE_DRY_RUN: 'true', SEAL_TABLE_SALES_OPTIONS: '杨巨成', SEAL_REQUEST_TIMEOUT_MS: '10',
+    SEAL_TABLE_DRY_RUN: 'true', SEAL_TABLE_SALES_OPTIONS: '杨巨成',
     POPO_OPEN_ACCESS_TOKEN: 'offline', POPO_ROBOT_SEND_URL: 'https://offline.invalid/send',
   });
   const sent = [];
@@ -34,7 +34,7 @@ test('registration group receives its preview, OA and unrelated groups remain is
     req.method = 'POST';
     await receive(req, { writeHead() { return this; }, end() {} });
   }
-  const caption = '@盖章小能手 帮我给 杨巨成 的报价单盖章';
+  const caption = '@盖章小能手 销售：杨巨成 客户：江娱 文件类型：报价单';
   await deliver('other', 'other', caption);
   await deliver('oa', 'oa', caption);
   await deliver('test', 'test', caption, { fileInfo: {name: '江娱报价单.doc', fileId: 'abc'} });
@@ -48,7 +48,8 @@ test('registration group receives its preview, OA and unrelated groups remain is
   assert.equal(sent[1].receiver, 'test');
   assert.equal(sent[1].message.content, '加急盖章请直接联系李卓军');
   await deliver('mpc', 'test', '@盖章小能手 盖章 MPC12345 杨巨成');
-  await t.waitFor(() => assert.equal(sent.length, 4));
+  await t.waitFor(() => assert.equal(sent.length, 3));
   assert.ok(sent.every(item => item.receiver === 'test'));
-  assert.equal(getSealRequest('mpc').status, 'recorded');
+  assert.equal(getSealRequest('mpc'), null);
+  assert.match(sent[2].message.content, /请填写/);
 });
