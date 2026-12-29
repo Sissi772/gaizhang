@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -7,16 +8,16 @@ import {
   extractSealCodes,
   isConfirmSubmitTrigger,
   isFileLike,
-  isSealMention,
+  isPrivateReceiver,
   isSealTrigger,
-  isUrgentSealRequest,
+  registrationCommand,
   isUrgentSealTrigger,
   messageContainsAnyKey,
   normalizeMessage,
   sortBySealCodeOrder,
 } from "./messages.mjs";
 import { completionDedupeKey, completionMessage, processTrigger, processTriggerWithFileMessages, requestSubmit } from "./worker.mjs";
-import { activeSealRequests, hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent, claimSealRequestNotice, markSealRequestNoticeSent, releaseSealRequestNotice } from "./state.mjs";
+import { hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent, claimSealRequestNotice, markSealRequestNoticeSent, releaseSealRequestNotice } from "./state.mjs";
 import { sendTeamImage, sendTeamText } from "./notify.mjs";
 import { attachFileToSealRequest, confirmSealRequestNotDuplicate, createSealRequest, findDuplicateConfirmationRequest, finalizeSealRequest, formatDuplicateFeedback, formatMissingFileFeedback, formatSealRequestFeedback, isDuplicateNegativeReply, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
 import { downloadMessageFile } from "./downloader.mjs";
@@ -85,18 +86,19 @@ async function handleRegistrationMessage(message) {
       return;
     }
   }
-  if (!isSealMention(raw)) {
+  const command = registrationCommand(message);
+  if (command === null) {
     if (isFileLike(raw)) attachFileToSealRequest(message);
     return;
   }
-  if (!isUrgentSealRequest(raw)) {
+  if (!command.includes("加急")) {
     // createSealRequest collects attachments on the command itself.
-    scheduleSealRegistration(message);
+    scheduleSealRegistration(message, command);
     return;
   }
   if (!claimTriggerAcknowledgement(message.id)) return;
   try {
-    await sendTeamText("加急盖章请直接联系李卓军", message.sessionId);
+    await sendTeamText("加急盖章请直接联系李卓军", message.isPrivate ? message.sender : message.sessionId);
     markTriggerAcknowledged(message.id);
   } catch (error) {
     releaseTriggerAcknowledgement(message.id);
@@ -138,26 +140,30 @@ async function sendSealRequestNoticeOnce(requestId, noticeType, text, receiver) 
 }
 
 async function handleSealRequestCompletion(event) {
+  const request = event.request;
+  if (!request) return;
+  const receiver = request.isPrivate ? request.sender : request.groupId;
+  if (request.isPrivate && !isPrivateReceiver(receiver)) throw new Error("Invalid private receiver");
   if (event.type === "duplicate") {
-    await sendSealRequestNoticeOnce(event.request.id, "duplicate", formatDuplicateFeedback(), event.request.groupId);
+    await sendSealRequestNoticeOnce(event.request.id, "duplicate", formatDuplicateFeedback(), receiver);
     return;
   }
-  if (event.type !== "recorded" || !event.request) return;
+  if (event.type !== "recorded") return;
   if (!event.request.files?.length) {
-    await sendSealRequestNoticeOnce(event.request.id, "missing-file", formatMissingFileFeedback(), event.request.groupId);
+    await sendSealRequestNoticeOnce(event.request.id, "missing-file", formatMissingFileFeedback(), receiver);
   }
   const result = event.result || {};
   await sendSealRequestNoticeOnce(
     event.request.id,
     "recorded",
     formatSealRequestFeedback({ rows: event.rows || [], dryRun: Boolean(result.dryRun), disabled: Boolean(result.disabled) }),
-    event.request.groupId,
+    receiver,
   );
 }
 
-function scheduleSealRegistration(anchor) {
-  const request = createSealRequest(anchor);
-  if (request.status === "recorded" || request.status === "disabled") return request;
+function scheduleSealRegistration(anchor, command) {
+  const request = createSealRequest(anchor, command);
+  if (request.status !== "waiting_files") return request;
   scheduleSealRequest(request, { onComplete: handleSealRequestCompletion });
   return request;
 }
@@ -234,8 +240,24 @@ const server = http.createServer(async (req, res) => {
   try {
     const payload = JSON.parse(await readBody(req));
     const rawMessage = messageFromPayload(payload);
-    appendLog("REQUEST_RECEIVED", summarizeIncoming(payload, rawMessage));
     const message = normalizeMessage(rawMessage);
+    // Only the dedicated local SDK callback marks a DM. Its sessionId may
+    // identify the bot itself and is never suitable as a reply address.
+    if (payload.channel === "private") {
+      const local = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket?.remoteAddress);
+      const allowed = local && config.privateSealEnabled && config.sealTable.enabled &&
+        Boolean(message.id) && isPrivateReceiver(message.sender);
+      if (allowed) {
+        message.isPrivate = true;
+        const key = JSON.stringify([message.sender, message.id]);
+        message.id = `dm-${createHash("sha256").update(key).digest("hex")}`;
+        appendLog("PRIVATE_EVENT", { id: message.id, msgType: rawMessage.msgType });
+        await handleRegistrationMessage(message);
+      }
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: !allowed }));
+      return;
+    }
+    appendLog("REQUEST_RECEIVED", summarizeIncoming(payload, rawMessage));
     if (!message.id) {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
       return;
@@ -292,12 +314,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 const registrationGroups = new Set(config.sealGroupTids.filter(group => group !== config.groupTid));
-if (config.sealTable.enabled && registrationGroups.size) {
+if (config.sealTable.enabled && (registrationGroups.size || config.privateSealEnabled)) {
+  if (config.privateSealEnabled) {
+    restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion, isPrivate: true });
+  }
   for (const groupId of registrationGroups) {
     restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion, groupId });
   }
 } else {
-  console.warn("[ae-bot] 登记未启用，请检查 SEAL_TABLE_ENABLED 和独立登记群 POPO_SEAL_GROUP_TID");
+  console.warn("[ae-bot] 登记未启用，请检查 SEAL_TABLE_ENABLED、POPO_SEAL_GROUP_TID 和 POPO_PRIVATE_SEAL_ENABLED");
 }
 
 const port = config.webhookPort;

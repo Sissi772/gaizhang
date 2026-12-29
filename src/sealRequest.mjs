@@ -1,5 +1,5 @@
 import { config } from "./config.mjs";
-import { commandTextAfterMention, extractAttachedFiles, isFileLike, normalizeMessage, isSealMention } from "./messages.mjs";
+import { registrationCommand, commandTextAfterMention, extractAttachedFiles, isFileLike, normalizeMessage, isSealMention } from "./messages.mjs";
 import { unwrapFabric } from "./json.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
 import {
@@ -19,6 +19,22 @@ const documentTypeTerms = [
 ];
 
 const senderNameCache = new Map();
+// The SDK may deliver an attachment before its command. Keep only metadata,
+// and only match files whose POPO timestamp is inside that command's window.
+const earlyPrivateFiles = new Map();
+
+function rememberPrivateFile(message) {
+  if (!message.sender || !message.timetag || earlyPrivateFiles.has(message.id)) return;
+  const files = registrationFiles(message.raw);
+  if (!files.length) return;
+  const { id, sender, timetag } = message;
+  const entry = { id, sender, timetag, files };
+  if (earlyPrivateFiles.size >= 500) earlyPrivateFiles.delete(earlyPrivateFiles.keys().next().value);
+  earlyPrivateFiles.set(id, entry);
+  setTimeout(() => {
+    if (earlyPrivateFiles.get(id) === entry) earlyPrivateFiles.delete(id);
+  }, config.sealRequestTimeoutMs).unref();
+}
 
 // A 171 event may carry the file name only in its text fields. Ordinary
 // messages mentioning a file are not evidence that it was uploaded.
@@ -35,14 +51,14 @@ function registrationFiles(raw) {
   return files;
 }
 
-export function createSealRequest(anchor) {
+export function createSealRequest(anchor, command = registrationCommand(anchor) ?? "") {
   const existing = getSealRequest(anchor.id);
   if (existing) return existing;
-  const command = commandTextAfterMention(anchor.raw || anchor) || "";
   const deadlineAt = Date.now() + config.sealRequestTimeoutMs;
   const request = {
     id: anchor.id,
-    groupId: anchor.sessionId || config.groupTid,
+    isPrivate: Boolean(anchor.isPrivate),
+    groupId: anchor.isPrivate ? null : anchor.sessionId || config.groupTid,
     sender: anchor.sender || "",
     senderName: anchor.senderName || "",
     commandText: command,
@@ -60,20 +76,42 @@ export function createSealRequest(anchor) {
     })),
     notices: {},
   };
+  if (anchor.isPrivate && anchor.timetag) {
+    for (const item of earlyPrivateFiles.values()) {
+      if (item.sender !== request.sender || item.timetag < request.triggerTime ||
+          item.timetag > request.triggerTime + config.sealRequestTimeoutMs) continue;
+      for (const file of item.files) {
+        if (file.fileId && request.files.some(existing => existing.fileId === file.fileId)) continue;
+        request.files.push({ ...file, sender: item.sender, timetag: item.timetag,
+          messageId: item.id, index: request.files.length });
+      }
+      earlyPrivateFiles.delete(item.id);
+    }
+  }
   upsertSealRequest(request);
   return request;
+}
+
+function sameConversation(request, message) {
+  if (request.isPrivate || message.isPrivate) {
+    return request.isPrivate && message.isPrivate && request.sender && request.sender === message.sender;
+  }
+  return String(request.groupId || config.groupTid) === String(message.sessionId || config.groupTid);
 }
 
 export function attachFileToSealRequest(message) {
   if (!isFileLike(message.raw || message)) return null;
   const candidates = activeSealRequests().filter((request) => (
-    String(request.groupId || config.groupTid) === String(message.sessionId || config.groupTid) &&
+    sameConversation(request, message) &&
     request.status === "waiting_files" && request.sender && request.sender === message.sender &&
     Number(message.timetag || Date.now()) >= Number(request.triggerTime || request.createdAtMs || Date.parse(request.createdAt) || 0) - 5000 &&
     Number(message.timetag || Date.now()) <= Number(request.deadlineAt || 0) + 5000
   ));
   const request = candidates.sort((a, b) => Number(b.createdAtMs || Date.parse(b.createdAt) || 0) - Number(a.createdAtMs || Date.parse(a.createdAt) || 0))[0];
-  if (!request) return null;
+  if (!request) {
+    if (message.isPrivate) rememberPrivateFile(message);
+    return null;
+  }
   const extracted = registrationFiles(message.raw || message);
   if (!extracted.length) return request;
   const existing = new Map((request.files || []).map((file) => [file.fileId || `${file.messageId}:${file.name}`, file]));
@@ -97,9 +135,10 @@ export function scheduleSealRequest(request, { onComplete } = {}) {
   }), delay);
 }
 
-export function restoreSealRequestSchedules({ onComplete, groupId } = {}) {
+export function restoreSealRequestSchedules({ onComplete, groupId, isPrivate = false } = {}) {
   const timers = [];
   for (const request of activeSealRequests()) {
+    if (Boolean(request.isPrivate) !== isPrivate || request.status !== "waiting_files") continue;
     if (groupId && String(request.groupId) !== groupId) continue;
     timers.push(scheduleSealRequest(request, { onComplete }));
   }
@@ -109,7 +148,7 @@ export function restoreSealRequestSchedules({ onComplete, groupId } = {}) {
 export function findDuplicateConfirmationRequest(message) {
   return activeSealRequests().find((request) => (
     request.status === "waiting_duplicate_confirmation" &&
-    String(request.groupId || config.groupTid) === String(message.sessionId || config.groupTid) &&
+    sameConversation(request, message) &&
     (!request.sender || !message.sender || request.sender === message.sender)
   )) || null;
 }
@@ -160,7 +199,8 @@ export async function finalizeSealRequest(requestId, { force = false, onComplete
 // Some SDKs only deliver @ events. Only query the configured registration
 // group and only within the requesting user's original attachment window.
 async function recoverMissingFiles(request) {
-  if (process.env.SEAL_FILE_LOOKUP !== "true" || request.files.length || !request.sender ||
+  // Fabric searches the operator's own conversations, not the bot's DMs.
+  if (request.isPrivate || process.env.SEAL_FILE_LOOKUP !== "true" || request.files.length || !request.sender ||
       !config.sealGroupTids.includes(String(request.groupId)) || !request.triggerTime) return;
   const start = Number(request.triggerTime);
   const end = start + config.sealRequestTimeoutMs;

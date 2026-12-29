@@ -53,6 +53,22 @@ export function isSealTrigger(msg) {
   return command !== null && command.includes("盖章") && extractSealCodes(msg).length > 0;
 }
 
+// A bare private wake word is a valid command (empty string). Null means ignore.
+export function registrationCommand(message) {
+  const raw = message.raw || message;
+  if (!message.isPrivate) return isSealMention(raw) ? commandTextAfterMention(raw) : null;
+  if (Number(raw.msgType || raw.msg_type) === 171 || raw.msgToken === "[文件]") return null;
+  const text = String(raw.text || raw.content || raw.context || raw.notify || raw.msg || "").trim();
+  const wake = "盖章小助手";
+  if (!text.startsWith(wake)) return null;
+  return text.slice(wake.length).replace(/^[\s:：,，、-]*/, "").trim();
+}
+
+export function isPrivateReceiver(uid) {
+  return typeof uid === "string" && /^[^\s@,;]+@[^\s@,;]+$/.test(uid) &&
+    !/@(?:app|cus)\.robot\.popo\.com$/i.test(uid) && uid !== config.botUid;
+}
+
 export function isSealMention(msg) {
   const command = commandTextAfterMention(msg);
   return command !== null && command.includes("盖章");
@@ -107,8 +123,8 @@ export function extractAttachedFiles(msg) {
   const files = [];
   for (const value of values) {
     if (!value || typeof value !== "object") continue;
-    const name = value.name || value.fileName || value.filename || value.title || value.fname || "";
-    const fileId = value.fileId || value.fileID || value.fid || value.ufid || "";
+    const name = value.name || value.fileName || value.file_name || value.filename || value.title || value.fname || "";
+    const fileId = value.fileId || value.fileID || value.file_id || value.fid || value.ufid || "";
     if (!name && !fileId) continue;
     files.push({ name: String(name || "未命名文件").replace(/<\/?HLT>/g, ""), fileId: String(fileId || "") });
   }
