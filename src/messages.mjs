@@ -63,37 +63,43 @@ export function sealPlainText(value) {
     .trim();
 }
 
-const privateWake = "盖章小助手";
-const shortForm = /^盖章(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])/u;
+const privateWake = "盖章小能手";
+const shortForm = /^盖章(?:小助手)?(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])/u;
+const formLabel = /(?:销售|客户(?:名称)?|文件类型)[ \t]*[:：]/u;
 
-function privateSealText(raw) {
+function registrationTexts(raw) {
   const fileEvent = Number(raw.msgType || raw.msg_type) === 171 || raw.msgToken === "[文件]";
-  let hint = "";
-  for (const field of [raw.text, raw.content, raw.context, raw.notify, raw.msg]) {
-    if (typeof field !== "string") continue;
-    const text = sealPlainText(field);
-    // A file name can start with the wake word. Require a form for mixed file events.
-    if (fileEvent && !/(?:销售|客户(?:名称)?|文件类型)\s*[:：]/u.test(text)) continue;
-    if (text.startsWith(privateWake)) return text;
-    if (shortForm.test(text)) hint = text;
-  }
-  return hint;
+  return [raw.text, raw.content, raw.context, raw.notify, raw.msg]
+    .filter(value => typeof value === "string")
+    .map(sealPlainText)
+    .filter(text => text && (!fileEvent || formLabel.test(text)));
 }
 
 export function needsPrivateWakeHint(message) {
-  return message.isPrivate && shortForm.test(privateSealText(message.raw || message));
+  return message.isPrivate && registrationTexts(message.raw || message).some(text => shortForm.test(text));
 }
 
-// A bare private wake word is a valid command (empty string). Null means ignore.
+// POPO can send a short notification and the full form in the same event.
+// Select one self-contained command, never splice text across representations.
 export function registrationCommand(message) {
-  const raw = message.raw || message;
-  if (!message.isPrivate) {
-    const command = afterBotMention(sealPlainText(msgText(raw)));
-    return command?.includes("盖章") ? command : null;
+  let best = null;
+  let bestScore = -1;
+  for (const text of registrationTexts(message.raw || message)) {
+    let command;
+    if (message.isPrivate) {
+      if (!text.startsWith(privateWake)) continue;
+      command = text.slice(privateWake.length).replace(/^[\s:：,，、-]*/, "").trim();
+    } else {
+      command = afterBotMention(text);
+      if (command === null || (!command.includes("盖章") && !formLabel.test(command))) continue;
+    }
+    const score = Number(/客户(?:名称)?[ \t]*[:：]/.test(command)) + Number(/文件类型[ \t]*[:：]/.test(command));
+    if (score > bestScore || (score === bestScore && command.length > best.length)) {
+      best = command;
+      bestScore = score;
+    }
   }
-  const text = privateSealText(raw);
-  if (!text.startsWith(privateWake)) return null;
-  return text.slice(privateWake.length).replace(/^[\s:：,，、-]*/, "").trim();
+  return best;
 }
 
 export function isPrivateReceiver(uid) {
@@ -162,18 +168,39 @@ function afterBotMention(trimmed) {
   }
   return null;
 }
+// A file may appear in both the single-file field and an attachment list.
+// Keep same-name entries within a list distinct even when the SDK omits IDs.
+export function registrationAttachments(raw) {
+  const files = [];
+  for (const source of [raw.fileInfos, raw.files, raw.attachments, raw.fileInfo]) {
+    const entries = (Array.isArray(source) ? source : [source]).map(attachmentInfo).filter(Boolean);
+    if (entries.length > 1) return entries;
+    if (entries.length === 1) files.push(entries[0]);
+  }
+  if (!files.length) {
+    const direct = attachmentInfo({ fileName: raw.fileName || raw.filename || raw.attachName, fileId: raw.fileId });
+    return direct ? [direct] : [];
+  }
+  const primary = files.find(file => file.fileId) || files[0];
+  const distinct = files.find(file => file.fileId && primary.fileId
+    ? file.fileId !== primary.fileId
+    : file.name !== primary.name);
+  return distinct ? [primary, distinct] : [primary];
+}
+
+function attachmentInfo(value) {
+  if (!value || typeof value !== "object") return null;
+  const name = value.name || value.fileName || value.file_name || value.filename || value.title || value.fname || "";
+  const fileId = value.fileId || value.fileID || value.file_id || value.fid || value.ufid || "";
+  if (!name && !fileId) return null;
+  return { name: String(name || "未命名文件").replace(/<\/?HLT>/g, ""), fileId: String(fileId || "") };
+}
+
 export function extractAttachedFiles(msg) {
   const raw = msg.raw || msg;
   const values = [raw.fileInfo, raw.fileInfos, raw.quoteInfo, raw.quoteInfos, raw.files, raw.attachments]
     .flatMap((value) => Array.isArray(value) ? value : value ? [value] : []);
-  const files = [];
-  for (const value of values) {
-    if (!value || typeof value !== "object") continue;
-    const name = value.name || value.fileName || value.file_name || value.filename || value.title || value.fname || "";
-    const fileId = value.fileId || value.fileID || value.file_id || value.fid || value.ufid || "";
-    if (!name && !fileId) continue;
-    files.push({ name: String(name || "未命名文件").replace(/<\/?HLT>/g, ""), fileId: String(fileId || "") });
-  }
+  const files = values.map(attachmentInfo).filter(Boolean);
   const directName = raw.fileName || raw.filename || raw.attachName;
   if (!files.length && directName) files.push({ name: String(directName), fileId: String(raw.fileId || "") });
   const unique = new Map();

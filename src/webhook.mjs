@@ -21,7 +21,7 @@ import {
 import { completionDedupeKey, completionMessage, processTrigger, processTriggerWithFileMessages, requestSubmit } from "./worker.mjs";
 import { hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent, claimSealRequestNotice, markSealRequestNoticeSent, releaseSealRequestNotice } from "./state.mjs";
 import { sendTeamImage, sendTeamText } from "./notify.mjs";
-import { takePreviousFiles, attachFileToSealRequest, confirmSealRequestNotDuplicate, createSealRequest, findDuplicateConfirmationRequest, finalizeSealRequest, formatDuplicateFeedback, formatMissingFileFeedback, formatSealRequestFeedback, isDuplicateNegativeReply, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
+import { createSealRequest, formatSealRequestFeedback, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
 import { downloadMessageFile } from "./downloader.mjs";
 
 const scheduledTriggers = new Set();
@@ -78,46 +78,28 @@ function summarizeIncoming(payload, rawMessage) {
 }
 
 async function handleRegistrationMessage(message) {
-  const raw = message.raw;
-  const previous = takePreviousFiles(message);
-  if (hasUrgentSealKeywords(raw)) return sendRegistrationReply(message);
-  if (isDuplicateNegativeReply(raw)) {
-    const pending = findDuplicateConfirmationRequest(message);
-    if (pending) {
-      void confirmSealRequestNotDuplicate(pending.id, handleSealRequestCompletion).catch((error) => {
-        appendLog("SEAL_DUPLICATE_CONFIRM_FAILED", { requestId: pending.id, error: error.message });
-      });
-      return;
-    }
-  }
+  if (hasUrgentSealKeywords(message.raw)) return sendRegistrationReply(message);
   const command = registrationCommand(message);
-  const needsHint = command === null && needsPrivateWakeHint(message);
-  if (command === null && !needsHint) {
-    if (isFileLike(raw)) attachFileToSealRequest(message);
-    return;
-  }
-  if (!needsHint && !command.includes("加急")) {
-    // createSealRequest collects attachments on the command itself.
-    const request = scheduleSealRegistration(message, command, previous);
-    if (message.isPrivate) {
-      appendLog("PRIVATE_SEAL_REQUEST", { id: message.id, status: request.status, files: request.files.length });
+  if (command === null) {
+    if (needsPrivateWakeHint(message)) {
+      return sendRegistrationReply(message, "私聊登记请以“盖章小能手”开头，填写客户和文件类型，并附上一个盖章文件。");
     }
     return;
   }
-  return sendRegistrationReply(message, needsHint);
+  if (command.includes("加急")) return sendRegistrationReply(message);
+  const request = createSealRequest(message, command);
+  if (request.error) return sendRegistrationReply(message, request.error);
+  if (request.status === "ready") scheduleSealRequest(request, { onComplete: handleSealRequestCompletion });
 }
 
-async function sendRegistrationReply(message, needsHint = false) {
+async function sendRegistrationReply(message, reply = "加急盖章请直接联系李卓军") {
   if (!claimTriggerAcknowledgement(message.id)) return;
   try {
-    const reply = needsHint
-      ? "私聊登记请将首行改为“盖章小助手”，再把需求和附件一起发送。"
-      : "加急盖章请直接联系李卓军";
     await sendTeamText(reply, message.isPrivate ? message.sender : message.sessionId);
     markTriggerAcknowledged(message.id);
   } catch (error) {
     releaseTriggerAcknowledgement(message.id);
-    appendLog(needsHint ? "PRIVATE_HINT_FAILED" : "URGENT_SEAL_NOTICE_FAILED", { triggerId: message.id, error: error.message });
+    appendLog("SEAL_REPLY_FAILED", { triggerId: message.id, error: error.message });
   }
 }
 
@@ -159,14 +141,6 @@ async function handleSealRequestCompletion(event) {
   if (!request) return;
   const receiver = request.isPrivate ? request.sender : request.groupId;
   if (request.isPrivate && !isPrivateReceiver(receiver)) throw new Error("Invalid private receiver");
-  if (event.type === "duplicate") {
-    await sendSealRequestNoticeOnce(event.request.id, "duplicate", formatDuplicateFeedback(), receiver);
-    return;
-  }
-  if (event.type !== "recorded") return;
-  if (!event.request.files?.length) {
-    await sendSealRequestNoticeOnce(event.request.id, "missing-file", formatMissingFileFeedback(), receiver);
-  }
   const result = event.result || {};
   await sendSealRequestNoticeOnce(
     event.request.id,
@@ -176,12 +150,6 @@ async function handleSealRequestCompletion(event) {
   );
 }
 
-function scheduleSealRegistration(anchor, command, previous) {
-  const request = createSealRequest(anchor, command, previous);
-  if (request.status !== "waiting_files") return request;
-  scheduleSealRequest(request, { onComplete: handleSealRequestCompletion });
-  return request;
-}
 async function quietSendImage(imagePath) {
   try {
     await sendTeamImage(imagePath);

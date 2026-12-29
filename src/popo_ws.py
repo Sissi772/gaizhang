@@ -166,9 +166,8 @@ def is_private_registration_text(value):
     text = re.sub(r"<br\s*/?>|</(?:p|div)>", "\n", html.unescape(value), flags=re.I)
     text = re.sub(r"</?(?:p|div|span|a|b|strong|font|HLT)\b[^>]*>", "", text, flags=re.I).strip()
     return (("盖章小能手" in text and "加急" in text)
-            or text.startswith("盖章小助手")
-            or re.match(r"^盖章(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])", text)
-            or re.fullmatch(r"(不是|没有|否)\s*[。.!！]?", text))
+            or text.startswith("盖章小能手")
+            or re.match(r"^盖章(?:小助手)?(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])", text))
 
 
 def forward_private(event):
@@ -176,13 +175,9 @@ def forward_private(event):
         return
     payload = as_payload(event)
     data = payload["eventData"]
-    # Do not queue unrelated conversations on disk if the receiver is down.
-    has_file = str(getattr(data["msgType"], "value", data["msgType"])) == "171" or any(data[field] for field in (
-        "fileInfo", "fileName", "fileInfos", "files", "attachments", "quoteInfo", "quoteInfos"
-    ))
-    if not has_file and not any(is_private_registration_text(data[k]) for k in ("text", "content", "context", "notify")):
-        # Advance the DM timeline without forwarding the chat body.
-        payload["eventData"] = {key: data[key] for key in ("uuid", "from", "timetag")}
+    # Registration only uses the attachments embedded in the command itself.
+    if not any(is_private_registration_text(data[k]) for k in ("text", "content", "context", "notify")):
+        return
     payload["channel"] = "private"
     forward_payload(payload)
 

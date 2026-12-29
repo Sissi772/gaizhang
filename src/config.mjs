@@ -59,7 +59,6 @@ export const config = {
     fieldCacheMs: Number(process.env.SEAL_TABLE_FIELD_CACHE_MS || 5 * 60 * 1000),
   },
   sealRequestStatePath: process.env.SEAL_REQUEST_STATE_PATH || "",
-  sealRequestTimeoutMs: Number(process.env.SEAL_REQUEST_TIMEOUT_MS || 2 * 60 * 1000),
 };
 
 export function resolveWorkspace(...parts) {

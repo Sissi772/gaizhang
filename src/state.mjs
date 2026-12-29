@@ -340,9 +340,11 @@ export function getSealRequest(id) {
 }
 
 export function activeSealRequests(now = Date.now()) {
-  return readState().sealRequests.filter((item) => (
-    item.status === "waiting_files" || item.status === "waiting_duplicate_confirmation"
-  ) && Number(item.deadlineAt || 0) >= now - 10 * 60 * 1000);
+  return readState().sealRequests.filter(item => {
+    if (item.status === "ready" || item.status === "writing") return true;
+    const legacy = item.status === "waiting_files" || item.status === "waiting_duplicate_confirmation";
+    return legacy && Number(item.deadlineAt || 0) >= now - 10 * 60 * 1000;
+  });
 }
 
 export function updateSealRequest(id, updates) {
