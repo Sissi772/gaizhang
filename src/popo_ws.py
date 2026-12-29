@@ -43,6 +43,7 @@ FORWARD_URL = os.getenv("AE_WS_FORWARD_URL", "http://127.0.0.1:8797")
 APP_KEY = os.getenv("POPO_APP_KEY", "")
 APP_SECRET = os.getenv("POPO_APP_SECRET", "")
 AES_KEY = os.getenv("POPO_AES_KEY", "")
+RECEIVE_ALL_MESSAGES = os.getenv("POPO_RECEIVE_ALL_MESSAGES", "true").strip().lower() in {"1", "true", "yes", "on"}
 PENDING_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "work", "ws-pending")
 
 
@@ -55,23 +56,31 @@ def as_payload(event):
             "uuid": data.uuid,
             "from": data.from_,
             "to": data.to,
-            "notify": data.notify,
-            "addtime": data.addtime,
-            "sessionType": data.session_type,
-            "sessionId": data.session_id,
-            "atType": data.at_type,
-            "atList": data.at_list,
-            "robotIds": data.robot_ids,
-            "quoteInfo": data.quote_info,
-            "quoteInfos": data.quote_infos,
-            "fileInfo": data.file_info,
-            "audioInfo": data.audio_info,
-            "videoInfo": data.video_info,
-            "mergeList": data.merge_list,
-            "mergeTitle": data.merge_title,
-            "enhanceNotify": data.enhance_notify,
-            "timetag": data.timetag,
-            "robotId": data.robot_id,
+            "notify": getattr(data, "notify", ""),
+            "context": getattr(data, "context", ""),
+            "content": getattr(data, "content", ""),
+            "text": getattr(data, "text", ""),
+            "addtime": getattr(data, "addtime", ""),
+            "sessionType": getattr(data, "session_type", ""),
+            "sessionId": getattr(data, "session_id", ""),
+            "atType": getattr(data, "at_type", ""),
+            "atList": getattr(data, "at_list", []),
+            "robotIds": getattr(data, "robot_ids", []),
+            "quoteInfo": getattr(data, "quote_info", None),
+            "quoteInfos": getattr(data, "quote_infos", []),
+            "fileInfo": getattr(data, "file_info", None),
+            "fileInfos": getattr(data, "file_infos", []),
+            "files": getattr(data, "files", []),
+            "attachments": getattr(data, "attachments", []),
+            "audioInfo": getattr(data, "audio_info", None),
+            "videoInfo": getattr(data, "video_info", None),
+            "mergeList": getattr(data, "merge_list", []),
+            "mergeTitle": getattr(data, "merge_title", ""),
+            "enhanceNotify": getattr(data, "enhance_notify", ""),
+            "timetag": getattr(data, "timetag", 0),
+            "robotId": getattr(data, "robot_id", ""),
+            "fromName": getattr(data, "from_name", ""),
+            "senderName": getattr(data, "sender_name", ""),
         },
     }
 
@@ -157,6 +166,29 @@ def forward(event):
                 time.sleep(attempt)
 
 
+def register_message_handler(dispatcher):
+    # File messages are often sent as ordinary group messages after the user
+    # mentions the bot. Prefer the SDK's all-group-message callback when it is
+    # available, and fall back to the established @bot callback otherwise.
+    if RECEIVE_ALL_MESSAGES:
+        for method_name in (
+            "on_group_message",
+            "on_group_message_received",
+            "on_group_msg",
+        ):
+            handler = getattr(dispatcher, method_name, None)
+            if callable(handler):
+                handler(forward)
+                print(f"[ae-ws] subscribed to {method_name}", flush=True)
+                return method_name
+    handler = getattr(dispatcher, "on_group_at_message", None)
+    if not callable(handler):
+        raise RuntimeError("POPO SDK does not expose a supported group message callback")
+    handler(forward)
+    print("[ae-ws] subscribed to on_group_at_message; ordinary file messages may need SDK support", flush=True)
+    return "on_group_at_message"
+
+
 def main():
     missing = [name for name, value in {
         "POPO_APP_KEY": APP_KEY,
@@ -168,7 +200,7 @@ def main():
 
     threading.Thread(target=replay_loop, daemon=True).start()
     dispatcher = EventDispatcher()
-    dispatcher.on_group_at_message(forward)
+    register_message_handler(dispatcher)
     print(f"[ae-ws] listening for group {GROUP_TID}; forwarding to {FORWARD_URL}", flush=True)
     # The SDK normally reconnects by itself, but a terminal client exit or an
     # unexpected SDK exception must not silently disable the subscription.
@@ -194,5 +226,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
-

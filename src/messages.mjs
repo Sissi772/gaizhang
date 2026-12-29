@@ -1,7 +1,7 @@
 import { config } from "./config.mjs";
-import { spawn } from "node:child_process";
 import { unwrapFabric } from "./json.mjs";
 import { recentMessagesFor, recordRecentMessage } from "./state.mjs";
+import { invokePopoTool } from "./popoTool.mjs";
 
 function msgId(msg) {
   return msg.uuid || msg.msg_id || msg.msgId || msg.id || msg.messageId;
@@ -23,6 +23,14 @@ function msgText(msg) {
 
 function sender(msg) {
   return msg.from || msg.nfrom || msg.fromUid || msg.senderUid || msg.uid || "";
+}
+
+function senderName(msg) {
+  return msg.fromName || msg.senderName || msg.from_name || msg.nfromName || msg.nickName || msg.nickname || msg.userName || msg.displayName || "";
+}
+
+function sessionId(msg) {
+  return msg.session_id || msg.sessionId || msg.nto || msg.to || msg.tid || "";
 }
 
 function timeTag(msg) {
@@ -55,6 +63,11 @@ export function isUrgentSealTrigger(msg) {
   return command !== null && command.includes("加急盖章") && extractSealCodes(msg).length > 0;
 }
 
+export function isUrgentSealRequest(msg) {
+  const command = commandTextAfterMention(msg);
+  return command !== null && command.includes("盖章") && command.includes("加急");
+}
+
 export function isConfirmSubmitTrigger(msg) {
   const command = commandTextAfterMention(msg);
   return command !== null && /^(确认提交|提交)$/.test(command.trim());
@@ -74,28 +87,47 @@ export function extractSealCodes(msg) {
     .filter(Boolean);
 }
 
-function commandTextAfterMention(msg) {
+export function commandTextAfterMention(msg) {
   const text = msgText(msg);
-  const mention = `@${config.botName}`;
-  // POPO may omit the space after an @ mention, e.g. "@盖章小能手盖章338918".
+  const aliases = [...new Set([config.botName, "盖章小助手", "盖章小能手"].filter(Boolean))];
   const trimmed = text.trim().replace(/[\u3000\s]+/g, " ");
-  const mentionPattern = new RegExp(`(^|[\\s\\u3000])${escapeRegExp(mention)}`);
-  const match = trimmed.match(mentionPattern);
-  if (match) {
+  for (const alias of aliases) {
+    const mention = `@${alias}`;
+    const mentionPattern = new RegExp(`(^|[\\s\\u3000])${escapeRegExp(mention)}`);
+    const match = trimmed.match(mentionPattern);
+    if (!match) continue;
     return trimmed.slice(match.index + match[0].length).replace(/^[\s:：,，、-]*/, "").trim();
   }
-  if (config.botUid && JSON.stringify(msg).includes(config.botUid)) return trimmed;
   return null;
+}
+export function extractAttachedFiles(msg) {
+  const raw = msg.raw || msg;
+  const values = [raw.fileInfo, raw.fileInfos, raw.quoteInfo, raw.quoteInfos, raw.files, raw.attachments]
+    .flatMap((value) => Array.isArray(value) ? value : value ? [value] : []);
+  const files = [];
+  for (const value of values) {
+    if (!value || typeof value !== "object") continue;
+    const name = value.name || value.fileName || value.filename || value.title || value.fname || "";
+    const fileId = value.fileId || value.fileID || value.fid || value.ufid || "";
+    if (!name && !fileId) continue;
+    files.push({ name: String(name || "未命名文件").replace(/<\/?HLT>/g, ""), fileId: String(fileId || "") });
+  }
+  const directName = raw.fileName || raw.filename || raw.attachName;
+  if (!files.length && directName) files.push({ name: String(directName), fileId: String(raw.fileId || "") });
+  const unique = new Map();
+  for (const file of files) unique.set(file.fileId || file.name, file);
+  return [...unique.values()];
 }
 
 export function isFileLike(msg) {
-  const raw = JSON.stringify(msg);
+  const raw = msg.raw || msg;
+  const serialized = JSON.stringify(raw);
   return (
-    Number(msg.msg_type) === 171 ||
-    Number(msg.msgType) === 171 ||
-    msg.msgToken === "[文件]" ||
-    Boolean(msg.fileInfo?.fileId || msg.quoteInfo?.fileId) ||
-    /docs\.popo\.netease\.com|office\.netease\.com/i.test(raw)
+    Number(raw.msg_type) === 171 ||
+    Number(raw.msgType) === 171 ||
+    raw.msgToken === "[文件]" ||
+    extractAttachedFiles(raw).length > 0 ||
+    /docs\.popo\.netease\.com|office\.netease\.com/i.test(serialized)
   );
 }
 
@@ -182,34 +214,6 @@ async function searchPopoMessages(query) {
   return [...unique.values()];
 }
 
-function invokePopoTool(tool, params) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [config.fabricCliEntry, "call", "--tool", tool, ...params], {
-      cwd: config.workspace,
-      windowsHide: true,
-      env: process.env,
-    });
-    let stdout = "";
-    let stderr = "";
-    const timeout = setTimeout(() => child.kill(), 120000);
-    child.stdout.on("data", (chunk) => (stdout += chunk.toString("utf8")));
-    child.stderr.on("data", (chunk) => (stderr += chunk.toString("utf8")));
-    child.on("error", (error) => {
-      clearTimeout(timeout);
-      reject(error);
-    });
-    child.on("close", (code) => {
-      clearTimeout(timeout);
-      if (code !== 0) return reject(new Error(`popo-cli ${tool} exited ${code}: ${stderr || stdout}`));
-      try {
-        resolve(JSON.parse(stdout));
-      } catch (error) {
-        reject(new Error(`popo-cli ${tool} returned invalid JSON: ${error.message}`));
-      }
-    });
-  });
-}
-
 export async function getContext(anchor) {
   return recentMessagesFor(anchor).map(normalizeMessage);
 }
@@ -219,6 +223,8 @@ export function normalizeMessage(msg) {
     id: msgId(msg),
     text: msgText(msg),
     sender: sender(msg),
+    senderName: senderName(msg),
+    sessionId: sessionId(msg),
     timetag: timeTag(msg),
     raw: msg,
   };

@@ -45,6 +45,16 @@ export const config = {
   robotApiBase: process.env.POPO_ROBOT_API_BASE || "https://open.popo.netease.com",
   robotAccessToken: process.env.POPO_OPEN_ACCESS_TOKEN || "",
   robotSendUrl: process.env.POPO_ROBOT_SEND_URL || "",
+  sealTable: {
+    enabled: String(process.env.SEAL_TABLE_ENABLED || "false").toLowerCase() === "true",
+    dryRun: String(process.env.SEAL_TABLE_DRY_RUN || "true").toLowerCase() === "true",
+    locationType: process.env.SEAL_TABLE_LOCATION_TYPE || "teamspace",
+    documentId: process.env.SEAL_TABLE_DOCUMENT_ID || "1b8394684f6345d18d3923e5f6bdae66",
+    datasheetId: process.env.SEAL_TABLE_DATASHEET_ID || "nodeb0c24c56-d0e2-4c9f-9c55-3f905fa4a7a0",
+    fieldCacheMs: Number(process.env.SEAL_TABLE_FIELD_CACHE_MS || 5 * 60 * 1000),
+  },
+  sealRequestStatePath: process.env.SEAL_REQUEST_STATE_PATH || "",
+  sealRequestTimeoutMs: Number(process.env.SEAL_REQUEST_TIMEOUT_MS || 2 * 60 * 1000),
 };
 
 export function resolveWorkspace(...parts) {

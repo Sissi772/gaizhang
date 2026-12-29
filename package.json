@@ -7,6 +7,7 @@
     "poll": "node src/poll.mjs",
     "webhook": "node src/webhook.mjs",
     "check": "node src/check.mjs",
-    "ws": "python src/popo_ws.py"
+    "ws": "python src/popo_ws.py",
+    "test:seal": "node --test src/sealRequest.test.mjs"
   }
 }
