@@ -224,7 +224,9 @@ const server = http.createServer(async (req, res) => {
         return;
       }
     }
-    if (isSealMention(rawMessage)) {
+    const messageGroup = message.sessionId || rawMessage.sessionId || rawMessage.session_id || "";
+    const isOverseasSealGroup = String(messageGroup) === String(config.groupTid);
+    if (!isOverseasSealGroup && isSealMention(rawMessage)) {
       if (isUrgentSealRequest(rawMessage)) {
         if (claimTriggerAcknowledgement(message.id)) {
           try {
