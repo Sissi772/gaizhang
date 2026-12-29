@@ -111,7 +111,19 @@ export function isUrgentSealTrigger(msg) {
   return command !== null && command.includes("加急盖章") && extractSealCodes(msg).length > 0;
 }
 
+// Inspect each text representation separately, never the filename or quoted message.
+export function hasUrgentSealKeywords(raw) {
+  const fileEvent = Number(raw.msgType || raw.msg_type) === 171 || raw.msgToken === "[文件]";
+  return [raw.text, raw.content, raw.context, raw.notify, raw.msg].some(value => {
+    if (typeof value !== "string") return false;
+    const text = sealPlainText(value);
+    if (fileEvent && /^(?:\[文件\]\s*)?[^\r\n]+\.[a-z\d]{1,10}$/i.test(text)) return false;
+    return text.includes("盖章小能手") && text.includes("加急");
+  });
+}
+
 export function isUrgentSealRequest(msg) {
+  if (hasUrgentSealKeywords(msg)) return true;
   const command = commandTextAfterMention(msg);
   return command !== null && command.includes("盖章") && command.includes("加急");
 }

@@ -214,4 +214,43 @@ test('private registration through the local bridge', async t => {
     assert.equal(requests().at(-1).rows[0].overview, 'NAILERCO INC-报价单');
     assert.equal(requests().at(-1).rows[0].sales, '杨巨成');
   });
+  await t.test('urgent keywords in the same message reply once without a registration or reminder', async () => {
+    const before = requests().length;
+    const count = sent.length;
+    const cases = [
+      ['private', '麻烦盖章小能手帮忙加急'],
+      ['private', '加急<br /><span>盖章小能手</span>'],
+      ['group', '@盖章小能手 加急'],
+      ['group', '这笔加急，麻烦盖章小能手处理'],
+      ['group', '加急 @盖章小能手 盖章'],
+    ];
+    for (const [index, [channel, text]] of cases.entries()) {
+      for (let n = 0; n < 2; n++) {
+        await deliver(alice, `urgent-both-${index}`, text, {sessionId: 'test'}, channel);
+      }
+      assert.equal(sent.length, count + index + 1);
+      assert.equal(sent.at(-1).receiver, channel === 'private' ? alice : 'test');
+      assert.equal(sent.at(-1).message.content, '加急盖章请直接联系李卓军');
+    }
+    await expire();
+    assert.equal(requests().length, before);
+    assert.equal(sent.length, count + cases.length);
+  });
+  await t.test('separate messages, quotes, file names and unrelated groups do not combine keywords', async () => {
+    const count = sent.length;
+    await deliver(bob, 'word1', '盖章小能手');
+    await deliver(bob, 'word2', '加急', {quoteInfo: {text: '盖章小能手'}});
+    await deliver(bob, 'word3', '[文件] 盖章小能手加急.doc', {msgType: 171});
+    await deliver(bob, 'word4', '盖章小能手 加急', {sessionId: 'other'}, 'group');
+    await expire();
+    assert.equal(sent.length, count);
+  });
+  await t.test('OA group can receive a keyword reply without an MPC number', async () => {
+    const count = sent.length;
+    await deliver(alice, 'oa-urgent', '@盖章小能手 加急', {sessionId: 'oa'}, 'group');
+    assert.equal(sent.length, count + 1);
+    assert.equal(sent.at(-1).receiver, 'oa');
+    assert.equal(sent.at(-1).message.content, '加急盖章请直接联系李卓军');
+    assert.equal(readState().queuedSealTriggers.length, 0);
+  });
 });

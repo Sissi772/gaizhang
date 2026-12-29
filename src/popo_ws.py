@@ -165,7 +165,8 @@ def is_private_registration_text(value):
         return False
     text = re.sub(r"<br\s*/?>|</(?:p|div)>", "\n", html.unescape(value), flags=re.I)
     text = re.sub(r"</?(?:p|div|span|a|b|strong|font|HLT)\b[^>]*>", "", text, flags=re.I).strip()
-    return (text.startswith("盖章小助手")
+    return (("盖章小能手" in text and "加急" in text)
+            or text.startswith("盖章小助手")
             or re.match(r"^盖章(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])", text)
             or re.fullmatch(r"(不是|没有|否)\s*[。.!！]?", text))
 

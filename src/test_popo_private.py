@@ -49,6 +49,13 @@ class PrivateBridgeTest(unittest.TestCase):
         bridge.forward_private(event("盖章流程怎么走？", msg_type=1))
         self.assertNotIn("text", self.sent[-1]["eventData"])
 
+    def test_urgent_keywords_forwarded_without_private_wake(self):
+        for text in ("麻烦盖章小能手加急", "加急<br /><span>盖章小能手</span>"):
+            bridge.forward_private(event(text, msg_type=1))
+            self.assertEqual(self.sent[-1]["eventData"]["text"], text)
+        bridge.forward_private(event("加急", msg_type=1))
+        self.assertNotIn("text", self.sent[-1]["eventData"])
+
     def test_isolation(self):
         bridge.forward_private(event("普通聊天", msg_type=1))
         marker = self.sent.pop()

@@ -8,6 +8,7 @@ import {
   extractSealCodes,
   isConfirmSubmitTrigger,
   isFileLike,
+  hasUrgentSealKeywords,
   isPrivateReceiver,
   isSealTrigger,
   registrationCommand,
@@ -79,6 +80,7 @@ function summarizeIncoming(payload, rawMessage) {
 async function handleRegistrationMessage(message) {
   const raw = message.raw;
   const previous = takePreviousFiles(message);
+  if (hasUrgentSealKeywords(raw)) return sendRegistrationReply(message);
   if (isDuplicateNegativeReply(raw)) {
     const pending = findDuplicateConfirmationRequest(message);
     if (pending) {
@@ -102,6 +104,10 @@ async function handleRegistrationMessage(message) {
     }
     return;
   }
+  return sendRegistrationReply(message, needsHint);
+}
+
+async function sendRegistrationReply(message, needsHint = false) {
   if (!claimTriggerAcknowledgement(message.id)) return;
   try {
     const reply = needsHint
@@ -283,6 +289,9 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: !registration }));
       return;
     }
+    // OA commands use their own queue. A keyword reply alone must never start a job.
+    const urgentReply = hasUrgentSealKeywords(rawMessage);
+    if (urgentReply) await sendRegistrationReply(message);
     recordRecentMessage(message);
     if (isFileLike(rawMessage)) void cacheIncomingFile(message);
     if (isConfirmSubmitTrigger(rawMessage)) {
@@ -297,7 +306,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
       return;
     }
-    if (isSealTrigger(rawMessage) && !isUrgentSealTrigger(rawMessage) && claimTriggerAcknowledgement(message.id)) {
+    if (!urgentReply && isSealTrigger(rawMessage) && !isUrgentSealTrigger(rawMessage) && claimTriggerAcknowledgement(message.id)) {
       try {
         await sendTeamText("稍等哦，当晚六点提交");
         markTriggerAcknowledged(message.id);
