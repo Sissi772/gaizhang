@@ -1,7 +1,7 @@
 """POPO long-connection bridge for the AE seal bot.
 
 The SDK receives group @bot events; this process forwards only the configured
-group to the existing Node receiver, which owns the business workflow.
+groups to the existing Node receiver, which owns the business workflow.
 """
 
 import json
@@ -39,6 +39,8 @@ def load_dotenv():
 load_dotenv()
 
 GROUP_TID = os.getenv("POPO_GROUP_TID", "8232468")
+SEAL_GROUPS = re.split(r"[,，\s]+", os.getenv("POPO_SEAL_GROUP_TID", ""))
+ALLOWED_GROUPS = {GROUP_TID, *SEAL_GROUPS} - {""}
 FORWARD_URL = os.getenv("AE_WS_FORWARD_URL", "http://127.0.0.1:8797")
 APP_KEY = os.getenv("POPO_APP_KEY", "")
 APP_SECRET = os.getenv("POPO_APP_SECRET", "")
@@ -69,6 +71,8 @@ def as_payload(event):
             "quoteInfo": getattr(data, "quote_info", None),
             "quoteInfos": getattr(data, "quote_infos", []),
             "fileInfo": getattr(data, "file_info", None),
+            "fileName": getattr(data, "file_name", ""),
+            "fileId": getattr(data, "file_id", ""),
             "fileInfos": getattr(data, "file_infos", []),
             "files": getattr(data, "files", []),
             "attachments": getattr(data, "attachments", []),
@@ -148,7 +152,7 @@ def forward(event):
         f"uuid={data.uuid} session={group_id} msg_type={data.msg_type}",
         flush=True,
     )
-    if group_id != str(GROUP_TID):
+    if group_id not in ALLOWED_GROUPS:
         print(f"[ae-ws] ignored non-target group {group_id}", flush=True)
         return
     payload_obj = as_payload(event)
@@ -201,7 +205,7 @@ def main():
     threading.Thread(target=replay_loop, daemon=True).start()
     dispatcher = EventDispatcher()
     register_message_handler(dispatcher)
-    print(f"[ae-ws] listening for group {GROUP_TID}; forwarding to {FORWARD_URL}", flush=True)
+    print(f"[ae-ws] listening for groups {sorted(ALLOWED_GROUPS)}; forwarding to {FORWARD_URL}", flush=True)
     # The SDK normally reconnects by itself, but a terminal client exit or an
     # unexpected SDK exception must not silently disable the subscription.
     delay = 2

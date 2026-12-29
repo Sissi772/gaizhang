@@ -1,5 +1,5 @@
 import { config } from "./config.mjs";
-import { commandTextAfterMention, extractAttachedFiles, isFileLike } from "./messages.mjs";
+import { commandTextAfterMention, extractAttachedFiles, isFileLike, normalizeMessage, isSealMention } from "./messages.mjs";
 import { unwrapFabric } from "./json.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
 import {
@@ -20,6 +20,21 @@ const documentTypeTerms = [
 
 const senderNameCache = new Map();
 
+// A 171 event may carry the file name only in its text fields. Ordinary
+// messages mentioning a file are not evidence that it was uploaded.
+function registrationFiles(raw) {
+  const files = extractAttachedFiles(raw);
+  if (Number(raw.msgType || raw.msg_type) !== 171 || files.some(file => file.name !== "未命名文件")) return files;
+  for (const value of [raw.context, raw.content, raw.text, raw.notify]) {
+    if (typeof value !== "string") continue;
+    const name = value.replace(/<\/?HLT>/g, "").replace(/^\s*\[文件\]\s*/, "").trim();
+    if (/^[^\\/:*?"<>|\r\n]{1,245}\.[a-z\d]{1,10}$/i.test(name)) {
+      return [{ name, fileId: files[0]?.fileId || raw.fileId || "" }];
+    }
+  }
+  return files;
+}
+
 export function createSealRequest(anchor) {
   const existing = getSealRequest(anchor.id);
   if (existing) return existing;
@@ -32,10 +47,11 @@ export function createSealRequest(anchor) {
     senderName: anchor.senderName || "",
     commandText: command,
     triggerText: anchor.text || command,
+    triggerTime: anchor.timetag || Date.now(),
     createdAt: new Date().toISOString(),
     deadlineAt,
     status: "waiting_files",
-    files: extractAttachedFiles(anchor.raw || anchor).map((file, index) => ({
+    files: registrationFiles(anchor.raw || anchor).map((file, index) => ({
       ...file,
       messageId: anchor.id,
       sender: anchor.sender || "",
@@ -52,13 +68,13 @@ export function attachFileToSealRequest(message) {
   if (!isFileLike(message.raw || message)) return null;
   const candidates = activeSealRequests().filter((request) => (
     String(request.groupId || config.groupTid) === String(message.sessionId || config.groupTid) &&
-    (!request.sender || !message.sender || request.sender === message.sender) &&
-    Number(message.timetag || Date.now()) >= Number(request.createdAtMs || Date.parse(request.createdAt) || 0) - 5000 &&
+    request.status === "waiting_files" && request.sender && request.sender === message.sender &&
+    Number(message.timetag || Date.now()) >= Number(request.triggerTime || request.createdAtMs || Date.parse(request.createdAt) || 0) - 5000 &&
     Number(message.timetag || Date.now()) <= Number(request.deadlineAt || 0) + 5000
   ));
   const request = candidates.sort((a, b) => Number(b.createdAtMs || Date.parse(b.createdAt) || 0) - Number(a.createdAtMs || Date.parse(a.createdAt) || 0))[0];
   if (!request) return null;
-  const extracted = extractAttachedFiles(message.raw || message);
+  const extracted = registrationFiles(message.raw || message);
   if (!extracted.length) return request;
   const existing = new Map((request.files || []).map((file) => [file.fileId || `${file.messageId}:${file.name}`, file]));
   for (const [index, file] of extracted.entries()) {
@@ -81,9 +97,12 @@ export function scheduleSealRequest(request, { onComplete } = {}) {
   }), delay);
 }
 
-export function restoreSealRequestSchedules({ onComplete } = {}) {
+export function restoreSealRequestSchedules({ onComplete, groupId } = {}) {
   const timers = [];
-  for (const request of activeSealRequests()) timers.push(scheduleSealRequest(request, { onComplete }));
+  for (const request of activeSealRequests()) {
+    if (groupId && String(request.groupId) !== groupId) continue;
+    timers.push(scheduleSealRequest(request, { onComplete }));
+  }
   return timers;
 }
 
@@ -107,6 +126,7 @@ export async function finalizeSealRequest(requestId, { force = false, onComplete
   if (!force && Date.now() < Number(request.deadlineAt || 0)) return request;
   if (!claimSealRequestRecord(requestId)) return getSealRequest(requestId);
   try {
+    await recoverMissingFiles(getSealRequest(requestId));
     const current = getSealRequest(requestId);
     const rows = await buildSealRows(current);
     const duplicates = duplicateRows(rows);
@@ -135,6 +155,51 @@ export async function finalizeSealRequest(requestId, { force = false, onComplete
   } finally {
     releaseSealRequestRecord(requestId);
   }
+}
+
+// Some SDKs only deliver @ events. Only query the configured registration
+// group and only within the requesting user's original attachment window.
+async function recoverMissingFiles(request) {
+  if (process.env.SEAL_FILE_LOOKUP !== "true" || request.files.length || !request.sender ||
+      !config.sealGroupTids.includes(String(request.groupId)) || !request.triggerTime) return;
+  const start = Number(request.triggerTime);
+  const end = start + config.sealRequestTimeoutMs;
+  if (!Number.isSafeInteger(start) || start < 1e12 || !Number.isSafeInteger(end)) return;
+  try {
+    const response = await invokePopoTool("popo_message_search", [
+      "type=1", "page=0", "pageSize=100", "msgType=0",
+      `sessionList=${JSON.stringify([String(request.groupId)])}`,
+      `timeStart=${start - 1}`, `timeEnd=${end + 1}`,
+    ], 10000);
+    const result = unwrapFabric(response);
+    if (!Array.isArray(result?.result_list) || result.has_more === true || Number(result.has_more) === 1) {
+      console.warn(`[ae-bot] incomplete file lookup for ${request.id}`);
+      return;
+    }
+    const files = collectRecoveredFiles(request, result.result_list, end);
+    if (files.length && !getSealRequest(request.id).files.length) {
+      updateSealRequest(request.id, { files });
+      console.info(`[ae-bot] recovered ${files.length} file(s) for ${request.id}`);
+    }
+  } catch {
+    console.warn(`[ae-bot] file lookup failed for ${request.id}`);
+  }
+}
+
+export function collectRecoveredFiles(request, rows, end) {
+  const messages = rows.map(normalizeMessage).filter(item => item.id && item.sender === request.sender &&
+    String(item.sessionId) === String(request.groupId) && item.timetag >= request.triggerTime && item.timetag <= end)
+    .sort((a, b) => a.timetag - b.timetag);
+  const files = new Map();
+  for (const item of messages) {
+    if (item.timetag > request.triggerTime && isSealMention(item.raw)) break;
+    if (Number(item.raw.msg_type || item.raw.msgType) !== 171) continue;
+    for (const file of registrationFiles(item.raw)) {
+      const key = file.fileId || `${item.id}:${file.name}`;
+      if (!files.has(key)) files.set(key, { ...file, sender: item.sender, messageId: item.id, timetag: item.timetag, index: files.size });
+    }
+  }
+  return [...files.values()];
 }
 
 async function buildSealRows(request) {
@@ -216,14 +281,21 @@ export function parseRequestText(input) {
   const normalized = raw.replace(/\s+/g, " ");
   const withoutUrgent = normalized.replace(/加急/g, "");
   const unknownSalesCandidate = withoutUrgent.match(/(?:给|为)\s*([^\s的]+(?:\s+[^\s的]+)?)\s*的/)?.[1] || "";
-  const cleaned = withoutUrgent
+  const suffix = /盖章\s+([^\r\n]+\.(?:docx?|xlsx?|pdf|pptx?))$/i.exec(withoutUrgent);
+  const cleaned = (suffix ? withoutUrgent.slice(0, suffix.index) : withoutUrgent)
     .replace(/^(请|麻烦|帮我|帮忙|需要|给我|为我)+/g, "")
     .replace(/^(给|为)\s*[^的]+的/, "")
     .replace(/^(帮我|请)\s*/g, "")
     .replace(/盖章/g, " ")
     .replace(/[：:，,、。.!！]+/g, " ")
     .trim();
-  const parsed = parseBusinessPhrase(cleaned);
+  // A file name in a text message can supply a customer hint, but does not
+  // certify an upload. Keep an explicit customer in the command first.
+  let parsed = parseBusinessPhrase(cleaned);
+  if (suffix && !parsed.customer) {
+    const file = parseFileName(suffix[1]);
+    if (file.reliable) parsed = { customer: file.customer, fileType: parsed.fileType || file.fileType };
+  }
   return {
     raw: normalized,
     ...parsed,
@@ -242,6 +314,8 @@ export function parseFileName(fileName) {
 
 function parseBusinessPhrase(input) {
   const text = String(input || "").replace(/[_]+/g, " ").replace(/\s+/g, " ").trim();
+  const typeOnly = documentTypeTerms.find(term => term.toLowerCase() === text.toLowerCase());
+  if (typeOnly) return { customer: "", fileType: text };
   const escapedTerms = documentTypeTerms.slice().sort((a, b) => b.length - a.length).map(escapeRegExp).join("|");
   const match = new RegExp(`(.+?)[\\s_-]*(${escapedTerms})(?=$|[\\s_.-])`, "i").exec(text);
   if (match) {

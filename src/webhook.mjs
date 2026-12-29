@@ -74,15 +74,34 @@ function summarizeIncoming(payload, rawMessage) {
   };
 }
 
-function isTargetGroup(message) {
-  const raw = message.raw || message;
-  const sessionId = raw.session_id || raw.sessionId || raw.nto || raw.to || raw.tid || "";
-  if (!sessionId) return true;
-  const targets = new Set([
-    String(config.groupTid),
-    ...config.sealGroupTids.map((value) => String(value)),
-  ]);
-  return targets.has(String(sessionId));
+async function handleRegistrationMessage(message) {
+  const raw = message.raw;
+  if (isDuplicateNegativeReply(raw)) {
+    const pending = findDuplicateConfirmationRequest(message);
+    if (pending) {
+      void confirmSealRequestNotDuplicate(pending.id, handleSealRequestCompletion).catch((error) => {
+        appendLog("SEAL_DUPLICATE_CONFIRM_FAILED", { requestId: pending.id, error: error.message });
+      });
+      return;
+    }
+  }
+  if (!isSealMention(raw)) {
+    if (isFileLike(raw)) attachFileToSealRequest(message);
+    return;
+  }
+  if (!isUrgentSealRequest(raw)) {
+    // createSealRequest collects attachments on the command itself.
+    scheduleSealRegistration(message);
+    return;
+  }
+  if (!claimTriggerAcknowledgement(message.id)) return;
+  try {
+    await sendTeamText("加急盖章请直接联系李卓军", message.sessionId);
+    markTriggerAcknowledged(message.id);
+  } catch (error) {
+    releaseTriggerAcknowledgement(message.id);
+    appendLog("URGENT_SEAL_NOTICE_FAILED", { triggerId: message.id, error: error.message });
+  }
 }
 
 async function quietSend(text) {
@@ -221,42 +240,15 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
       return;
     }
-    if (!isTargetGroup(message)) {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
+    const group = String(message.sessionId || "");
+    if (group !== String(config.groupTid)) {
+      const registration = config.sealGroupTids.includes(group) && config.sealTable.enabled;
+      if (registration) await handleRegistrationMessage(message);
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: !registration }));
       return;
     }
     recordRecentMessage(message);
-    if (isFileLike(rawMessage)) {
-      attachFileToSealRequest(message);
-      void cacheIncomingFile(message);
-    }
-    if (isDuplicateNegativeReply(rawMessage)) {
-      const duplicateRequest = findDuplicateConfirmationRequest(message);
-      if (duplicateRequest) {
-        void confirmSealRequestNotDuplicate(duplicateRequest.id, handleSealRequestCompletion).catch((error) => {
-          appendLog("SEAL_DUPLICATE_CONFIRM_FAILED", { requestId: duplicateRequest.id, error: error.stack || error.message });
-        });
-        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, duplicateConfirmed: true }));
-        return;
-      }
-    }
-    const messageGroup = message.sessionId || rawMessage.sessionId || rawMessage.session_id || "";
-    const isOverseasSealGroup = String(messageGroup) === String(config.groupTid);
-    if (!isOverseasSealGroup && isSealMention(rawMessage)) {
-      if (isUrgentSealRequest(rawMessage)) {
-        if (claimTriggerAcknowledgement(message.id)) {
-          try {
-            await sendTeamText("加急盖章请直接联系李卓军");
-            markTriggerAcknowledged(message.id);
-          } catch (error) {
-            releaseTriggerAcknowledgement(message.id);
-            appendLog("URGENT_SEAL_NOTICE_FAILED", { triggerId: message.id, error: error.message });
-          }
-        }
-      } else {
-        scheduleSealRegistration(message);
-      }
-    }
+    if (isFileLike(rawMessage)) void cacheIncomingFile(message);
     if (isConfirmSubmitTrigger(rawMessage)) {
       if (!hasHandled(message.id)) {
         const result = await requestSubmit(message);
@@ -299,7 +291,14 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion });
+const registrationGroups = new Set(config.sealGroupTids.filter(group => group !== config.groupTid));
+if (config.sealTable.enabled && registrationGroups.size) {
+  for (const groupId of registrationGroups) {
+    restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion, groupId });
+  }
+} else {
+  console.warn("[ae-bot] 登记未启用，请检查 SEAL_TABLE_ENABLED 和独立登记群 POPO_SEAL_GROUP_TID");
+}
 
 const port = config.webhookPort;
 server.listen(port, () => {

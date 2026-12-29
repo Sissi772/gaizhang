@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { config } from "./config.mjs";
 
-export function invokePopoTool(tool, params = []) {
+export function invokePopoTool(tool, params = [], timeoutMs = 120000) {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [config.fabricCliEntry, "call", "--tool", tool, ...params], {
       cwd: config.workspace,
@@ -10,7 +10,7 @@ export function invokePopoTool(tool, params = []) {
     });
     let stdout = "";
     let stderr = "";
-    const timeout = setTimeout(() => child.kill(), 120000);
+    const timeout = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.on("data", (chunk) => (stdout += chunk.toString("utf8")));
     child.stderr.on("data", (chunk) => (stderr += chunk.toString("utf8")));
     child.on("error", (error) => {
