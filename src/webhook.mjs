@@ -11,6 +11,7 @@ import {
   isPrivateReceiver,
   isSealTrigger,
   registrationCommand,
+  needsPrivateWakeHint,
   isUrgentSealTrigger,
   messageContainsAnyKey,
   normalizeMessage,
@@ -88,22 +89,29 @@ async function handleRegistrationMessage(message) {
     }
   }
   const command = registrationCommand(message);
-  if (command === null) {
+  const needsHint = command === null && needsPrivateWakeHint(message);
+  if (command === null && !needsHint) {
     if (isFileLike(raw)) attachFileToSealRequest(message);
     return;
   }
-  if (!command.includes("加急")) {
+  if (!needsHint && !command.includes("加急")) {
     // createSealRequest collects attachments on the command itself.
-    scheduleSealRegistration(message, command, previous);
+    const request = scheduleSealRegistration(message, command, previous);
+    if (message.isPrivate) {
+      appendLog("PRIVATE_SEAL_REQUEST", { id: message.id, status: request.status, files: request.files.length });
+    }
     return;
   }
   if (!claimTriggerAcknowledgement(message.id)) return;
   try {
-    await sendTeamText("加急盖章请直接联系李卓军", message.isPrivate ? message.sender : message.sessionId);
+    const reply = needsHint
+      ? "私聊登记请将首行改为“盖章小助手”，再把需求和附件一起发送。"
+      : "加急盖章请直接联系李卓军";
+    await sendTeamText(reply, message.isPrivate ? message.sender : message.sessionId);
     markTriggerAcknowledged(message.id);
   } catch (error) {
     releaseTriggerAcknowledgement(message.id);
-    appendLog("URGENT_SEAL_NOTICE_FAILED", { triggerId: message.id, error: error.message });
+    appendLog(needsHint ? "PRIVATE_HINT_FAILED" : "URGENT_SEAL_NOTICE_FAILED", { triggerId: message.id, error: error.message });
   }
 }
 
@@ -254,6 +262,11 @@ const server = http.createServer(async (req, res) => {
         message.id = `dm-${createHash("sha256").update(key).digest("hex")}`;
         appendLog("PRIVATE_EVENT", { id: message.id, msgType: rawMessage.msgType });
         await handleRegistrationMessage(message);
+      } else if (local) {
+        appendLog("PRIVATE_EVENT_IGNORED", {
+          privateEnabled: config.privateSealEnabled, tableEnabled: config.sealTable.enabled,
+          hasId: Boolean(message.id), validSender: isPrivateReceiver(message.sender),
+        });
       }
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: !allowed }));
       return;

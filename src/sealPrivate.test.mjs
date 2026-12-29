@@ -177,4 +177,41 @@ test('private registration through the local bridge', async t => {
     await expire();
     assert.equal(requests().at(-1).files.length, 0);
   });
+  const form = '销售：<a>杨巨成</a><br />客户：江娱<br />文件类型：报价单';
+  const attachment = {fileInfo: {name: '江娱报价单.doc'}};
+  await t.test('short private form gives one prompt on replay without creating a request', async () => {
+    const before = requests().length;
+    const replies = sent.length;
+    for (let i = 0; i < 2; i++) await deliver(alice, 'short', `盖章<br />${form}`, attachment);
+    await expire();
+    assert.equal(requests().length, before);
+    assert.equal(sent.length, replies + 1);
+    assert.equal(sent.at(-1).receiver, alice);
+    assert.match(sent.at(-1).message.content, /首行改为“盖章小助手”/);
+  });
+  await t.test('private mixed attachment with a form in the body uses the labelled sales and customer', async () => {
+    await deliver(alice, 'private-form', '[文件]', {
+      ...attachment, msgType: 171, content: `<div>${wake}<br />${form}</div>`,
+    });
+    await expire();
+    assert.equal(sent.at(-1).receiver, alice);
+    assert.equal(requests().at(-1).rows[0].overview, '江娱-报价单');
+    assert.match(sent.at(-1).message.content, /预览.*\n客户：江娱\n文件类型：报价单\n销售：杨巨成$/);
+  });
+  await t.test('group rich text preserves labels even without a reliable file name', async () => {
+    await deliver(alice, 'group-form', '', {
+      sessionId: 'test', notify: `@盖章小能手 盖章<br />${form}`,
+      fileInfo: {name: '其他合同.doc'},
+    }, 'group');
+    await expire();
+    assert.equal(sent.at(-1).receiver, 'test');
+    assert.equal(requests().at(-1).rows[0].overview, '江娱-报价单');
+    assert.match(sent.at(-1).message.content, /预览.*\n客户：江娱\n文件类型：报价单\n销售：杨巨成$/);
+  });
+  await t.test('a partial form preserves the stated customer and gets the type from the file', async () => {
+    await deliver(alice, 'partial-form', `${wake}\r\n销售: @杨巨成\r\n客户名称: NAILERCO&nbsp;INC\r\n文件类型：`, attachment);
+    await expire();
+    assert.equal(requests().at(-1).rows[0].overview, 'NAILERCO INC-报价单');
+    assert.equal(requests().at(-1).rows[0].sales, '杨巨成');
+  });
 });

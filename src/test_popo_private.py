@@ -40,6 +40,15 @@ class PrivateBridgeTest(unittest.TestCase):
         self.assertTrue(all(p["channel"] == "private" for p in self.sent))
         self.assertEqual(self.sent[-1]["eventData"]["fileInfo"]["file_name"], "A.pdf")
 
+    def test_rich_forms_forwarded_for_prompt_and_registration(self):
+        form = "<br />销售：杨巨成<br />客户：江娱<br />文件类型：报价单"
+        bridge.forward_private(event("盖章" + form, msg_type=1))
+        bridge.forward_private(event("[富文本]", content="<p>盖章小助手</p>" + form, msg_type=1))
+        self.assertEqual(self.sent[0]["eventData"]["text"], "盖章" + form)
+        self.assertIn("盖章小助手", self.sent[1]["eventData"]["content"])
+        bridge.forward_private(event("盖章流程怎么走？", msg_type=1))
+        self.assertNotIn("text", self.sent[-1]["eventData"])
+
     def test_isolation(self):
         bridge.forward_private(event("普通聊天", msg_type=1))
         marker = self.sent.pop()

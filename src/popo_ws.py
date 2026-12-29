@@ -3,6 +3,7 @@
 Forward configured groups and opt-in private registration events to Node.
 """
 
+import html
 import json
 import logging
 import os
@@ -159,17 +160,26 @@ def forward(event):
     forward_payload(as_payload(event))
 
 
+def is_private_registration_text(value):
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"<br\s*/?>|</(?:p|div)>", "\n", html.unescape(value), flags=re.I)
+    text = re.sub(r"</?(?:p|div|span|a|b|strong|font|HLT)\b[^>]*>", "", text, flags=re.I).strip()
+    return (text.startswith("盖章小助手")
+            or re.match(r"^盖章(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])", text)
+            or re.fullmatch(r"(不是|没有|否)\s*[。.!！]?", text))
+
+
 def forward_private(event):
     if not PRIVATE_ENABLED:
         return
     payload = as_payload(event)
     data = payload["eventData"]
     # Do not queue unrelated conversations on disk if the receiver is down.
-    text = str(data["text"] or data["content"] or data["context"] or data["notify"] or "").strip()
     has_file = str(getattr(data["msgType"], "value", data["msgType"])) == "171" or any(data[field] for field in (
         "fileInfo", "fileName", "fileInfos", "files", "attachments", "quoteInfo", "quoteInfos"
     ))
-    if not (has_file or text.startswith("盖章小助手") or re.fullmatch(r"(不是|没有|否)\s*[。.!！]?", text)):
+    if not has_file and not any(is_private_registration_text(data[k]) for k in ("text", "content", "context", "notify")):
         # Advance the DM timeline without forwarding the chat body.
         payload["eventData"] = {key: data[key] for key in ("uuid", "from", "timetag")}
     payload["channel"] = "private"
@@ -244,6 +254,7 @@ def register_private_handler(dispatcher):
 def main():
     if "--check-private" in sys.argv:
         # No token requests or live connections during SDK inspection.
+        print(f"[ae-ws] private registration enabled={PRIVATE_ENABLED}", flush=True)
         raise SystemExit(0 if register_private_handler(EventDispatcher()) else 1)
     missing = [name for name, value in {
         "POPO_APP_KEY": APP_KEY,
@@ -258,6 +269,8 @@ def main():
     register_message_handler(dispatcher)
     if PRIVATE_ENABLED:
         register_private_handler(dispatcher)
+    else:
+        print("[ae-ws] private registration disabled; check POPO_PRIVATE_SEAL_ENABLED and SEAL_TABLE_ENABLED", flush=True)
     print(f"[ae-ws] listening for groups {sorted(ALLOWED_GROUPS)}; forwarding to {FORWARD_URL}", flush=True)
     # The SDK normally reconnects by itself, but a terminal client exit or an
     # unexpected SDK exception must not silently disable the subscription.

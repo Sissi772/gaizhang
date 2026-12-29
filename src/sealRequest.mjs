@@ -1,5 +1,5 @@
 import { config } from "./config.mjs";
-import { registrationCommand, commandTextAfterMention, extractAttachedFiles, isFileLike, normalizeMessage, isSealMention } from "./messages.mjs";
+import { sealPlainText, registrationCommand, commandTextAfterMention, extractAttachedFiles, isFileLike, normalizeMessage, isSealMention } from "./messages.mjs";
 import { unwrapFabric } from "./json.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
 import {
@@ -328,9 +328,8 @@ async function buildSealRows(request) {
   const sources = files.length > 1 ? files : files.length === 1 ? files : [null];
   return sources.map((file) => {
     const fromFile = file ? parseFileName(file.name) : null;
-    const parsed = files.length > 1
-      ? fromFile
-      : command.reliable ? command : (fromFile || command);
+    const preferCommand = files.length <= 1 && (command.reliable || command.fields);
+    const parsed = preferCommand ? command : (fromFile || command);
     const customer = parsed.customer || command.customer || fromFile?.customer || "未识别客户";
     const fileType = parsed.fileType || command.fileType || fromFile?.fileType || "未识别文件类型";
     const overview = files.length > 1 && file?.name
@@ -362,9 +361,9 @@ async function resolveSalesOptions() {
 }
 
 async function resolveSales(request, command, salesOptions) {
-  const fromCommand = salesOptions
-    .slice().sort((a, b) => b.length - a.length)
-    .find((name) => command.raw.includes(name));
+  const fromCommand = command.fields
+    ? salesOptions.find(name => name === command.fields.sales)
+    : salesOptions.slice().sort((a, b) => b.length - a.length).find(name => command.raw.includes(name));
   if (fromCommand) return fromCommand;
   let senderName = request.senderName;
   if (!senderName && request.sender) senderName = await lookupSenderName(request.sender);
@@ -394,8 +393,31 @@ async function lookupSenderName(uid) {
   }
 }
 
+// Parse labelled lines before the free-text heuristic. A missing field can
+// then fall back to the attachment without consuming another line's label.
+function readSealFields(text) {
+  const fields = {};
+  const labels = /(?:^|[\s,，;；])(销售|客户名称|客户|文件类型)[ \t]*[:：]/gu;
+  const matches = [...text.matchAll(labels)];
+  if (!matches.length) return null;
+  for (const [i, match] of matches.entries()) {
+    const label = match[1];
+    const value = text.slice(match.index + match[0].length, matches[i + 1]?.index)
+      .split(/\n|\[文件\]/u, 1)[0].trim();
+    if (label === "销售") fields.sales = value.replace(/^[@＠]\s*/, "");
+    else if (label === "文件类型") fields.fileType = value;
+    else fields.customer = value;
+  }
+  return fields;
+}
+
 export function parseRequestText(input) {
-  const raw = String(input || "").trim();
+  const raw = sealPlainText(input);
+  const fields = readSealFields(raw);
+  if (fields) {
+    const { customer = "", fileType = "" } = fields;
+    return { raw, customer, fileType, fields, reliable: Boolean(customer && fileType) };
+  }
   const normalized = raw.replace(/\s+/g, " ");
   const withoutUrgent = normalized.replace(/加急/g, "");
   const unknownSalesCandidate = withoutUrgent.match(/(?:给|为)\s*([^\s的]+(?:\s+[^\s的]+)?)\s*的/)?.[1] || "";

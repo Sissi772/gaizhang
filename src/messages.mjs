@@ -53,15 +53,47 @@ export function isSealTrigger(msg) {
   return command !== null && command.includes("盖章") && extractSealCodes(msg).length > 0;
 }
 
+// Preserve field boundaries in POPO rich text. Keep OA's own command parser separate.
+export function sealPlainText(value) {
+  return String(value || "")
+    .replace(/(?:<|&lt;)br\s*\/?\s*(?:>|&gt;)|<\/(?:p|div)>|\r\n?/gi, "\n")
+    .replace(/<\/?(?:p|div|span|a|b|strong|font|HLT)\b[^>]*>/gi, "")
+    .replace(/&nbsp;|&#160;|\u00a0/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .trim();
+}
+
+const privateWake = "盖章小助手";
+const shortForm = /^盖章(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])/u;
+
+function privateSealText(raw) {
+  const fileEvent = Number(raw.msgType || raw.msg_type) === 171 || raw.msgToken === "[文件]";
+  let hint = "";
+  for (const field of [raw.text, raw.content, raw.context, raw.notify, raw.msg]) {
+    if (typeof field !== "string") continue;
+    const text = sealPlainText(field);
+    // A file name can start with the wake word. Require a form for mixed file events.
+    if (fileEvent && !/(?:销售|客户(?:名称)?|文件类型)\s*[:：]/u.test(text)) continue;
+    if (text.startsWith(privateWake)) return text;
+    if (shortForm.test(text)) hint = text;
+  }
+  return hint;
+}
+
+export function needsPrivateWakeHint(message) {
+  return message.isPrivate && shortForm.test(privateSealText(message.raw || message));
+}
+
 // A bare private wake word is a valid command (empty string). Null means ignore.
 export function registrationCommand(message) {
   const raw = message.raw || message;
-  if (!message.isPrivate) return isSealMention(raw) ? commandTextAfterMention(raw) : null;
-  if (Number(raw.msgType || raw.msg_type) === 171 || raw.msgToken === "[文件]") return null;
-  const text = String(raw.text || raw.content || raw.context || raw.notify || raw.msg || "").trim();
-  const wake = "盖章小助手";
-  if (!text.startsWith(wake)) return null;
-  return text.slice(wake.length).replace(/^[\s:：,，、-]*/, "").trim();
+  if (!message.isPrivate) {
+    const command = afterBotMention(sealPlainText(msgText(raw)));
+    return command?.includes("盖章") ? command : null;
+  }
+  const text = privateSealText(raw);
+  if (!text.startsWith(privateWake)) return null;
+  return text.slice(privateWake.length).replace(/^[\s:：,，、-]*/, "").trim();
 }
 
 export function isPrivateReceiver(uid) {
@@ -104,9 +136,11 @@ export function extractSealCodes(msg) {
 }
 
 export function commandTextAfterMention(msg) {
-  const text = msgText(msg);
+  return afterBotMention(msgText(msg).trim().replace(/[\u3000\s]+/g, " "));
+}
+
+function afterBotMention(trimmed) {
   const aliases = [...new Set([config.botName, "盖章小助手", "盖章小能手"].filter(Boolean))];
-  const trimmed = text.trim().replace(/[\u3000\s]+/g, " ");
   for (const alias of aliases) {
     const mention = `@${alias}`;
     const mentionPattern = new RegExp(`(^|[\\s\\u3000])${escapeRegExp(mention)}`);
