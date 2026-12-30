@@ -33,17 +33,19 @@ test('all groups register, only the AE group queues OA tasks', async (t) => {
       console.log(JSON.stringify({data:{result_list}}));
       process.exit(0);
     }
-    const ids = ['inline', 'separate', 'multi', 'manual'];
-    const names = [' 江娱报价单.doc', '', ' A.doc B.doc', ''];
-    const row = id => ({uuid:id, nfrom:'sender', context:body+(id==='manual'?' 江娱报价单.doc':'')});
+    const ids = ['inline', 'separate', 'multi', 'manual', 'ae-inline'];
+    const names = [' 江娱报价单.doc', '', ' A.doc B.doc', '', ' 【结算】#366558 海外项目 2026年10&amp;11月.xlsx 海外 2026.11 结算.pdf\\n附件 3.docx'];
+    const group = id => id === 'ae-inline' ? 'oa' : 'test';
+    const row = id => ({uuid:id, nfrom:'sender', context:id === 'ae-inline' ? '@盖章小能手 盖章' :
+      body+(id==='manual'?' 江娱报价单.doc':'')});
     if (args[2] === 'popo_message_search') {
-      const result_list = ids.map((id,i) => ({msg_id:id,nfrom:'sender',session_id:'test',sessionType:3,
+      const result_list = ids.map((id,i) => ({msg_id:id,nfrom:'sender',session_id:group(id),sessionType:3,
         t_msg:stamp,content:row(id).context.replaceAll('盖章小能手','<HLT>盖章小能手</HLT>')+names[i]}));
       console.log(JSON.stringify({data:{result_list}}));
     } else if (args[2] === 'popo_message_context') {
       const target = param('sessionMsg')[0].uuids[0];
       const contextInfo = [[{uuid:'previous',nfrom:'sender',context:'A.doc'},row(target)]];
-      console.log(JSON.stringify({data:{msgContext:[{sessionId:'test',contextInfo}]}}));
+      console.log(JSON.stringify({data:{msgContext:[{sessionId:group(target),contextInfo}]}}));
     } else process.exit(1);
   `);
   process.env.POPO_FABRIC_CLI = fakeCli;
@@ -94,16 +96,25 @@ test('all groups register, only the AE group queues OA tasks', async (t) => {
   const both = original.replace('@盖章小能手 盖章', '盖章 12345678');
   await deliver('empty', '', both);
   await deliver('other', 'other', both);
-  await deliver('oa', 'oa', both);
-  await deliver('oa', 'oa', both);
-  await deliver('no-code', 'oa', original.replace('江娱', '江娱2026'));
-  await deliver('after-hours', 'oa', caption, { timetag: Date.parse('2026-12-30T23:30:00+08:00') });
+  const aeFile = { fileInfo: { name: '【结算】#12345678 海外项目 10.11月.xlsx' } };
+  await deliver('oa', 'oa', '@盖章小能手 盖章12345678', aeFile);
+  await deliver('oa', 'oa', '@盖章小能手 盖章12345678', aeFile);
+  await deliver('no-code', 'oa', original.replace('江娱', '江娱2026'), aeFile);
+  await deliver('after-hours', 'oa', '@盖章小能手 盖章', { ...aeFile, msgType:171, timetag: Date.parse('2026-12-30T23:30:00+08:00') });
   await t.waitFor(() => assert.equal(sent.length, 10));
   assert.equal(getSealRequest('empty'), null);
   for (const id of ['other', 'oa', 'no-code', 'after-hours']) {
     assert.equal(getSealRequest(id).status, 'recorded');
     assert.equal(getSealRequest(id).groupId, id === 'other' ? 'other' : 'oa');
   }
+  for (const id of ['oa','no-code','after-hours']) {
+    const row = getSealRequest(id).rows[0];
+    assert.equal(row.overview, aeFile.fileInfo.name);
+    assert.equal(row.sales, undefined);
+    assert.equal(row.project, '网易游戏');
+  }
+  assert.equal(getSealRequest('other').rows[0].project, undefined);
+  assert.equal(getSealRequest('other').rows[0].sales, '杨巨成');
   assert.deepEqual(queuedSealTriggers().map(item => [item.id, item.codes]), [['oa', ['12345678']]]);
   assert.ok(readState().recentMessages.every(item => item.sessionId === 'oa'));
   assert.equal(sent.filter(item => item.receiver === 'other').length, 1);
@@ -113,7 +124,7 @@ test('all groups register, only the AE group queues OA tasks', async (t) => {
   await deliver('oa-missing', 'oa', missing);
   await deliver('oa-missing', 'oa', missing);
   assert.equal(sent.length, 12);
-  assert.ok(sent.slice(-2).some(item => item.message.content.includes('请填写')));
+  assert.ok(sent.slice(-2).some(item => item.message.content.includes('未识别到盖章文件')));
   assert.ok(sent.slice(-2).some(item => item.message.content.includes('六点提交')));
   assert.equal(queuedSealTriggers().length, 2);
   const { config } = await import('./config.mjs');
@@ -131,6 +142,36 @@ test('all groups register, only the AE group queues OA tasks', async (t) => {
     const triggers = await searchRecentSealTriggers();
     assert.deepEqual(triggers.map(item => item.id), ['poll-oa']);
     assert.ok(readState().recentMessages.every(item => item.sessionId === 'oa'));
+  });
+  await t.test('AE registration finds the inline filename only on the triggering message', async () => {
+    const count = sent.length;
+    const queued = queuedSealTriggers().length;
+    await deliver('ae-inline', 'oa', '@盖章小能手 盖章', {
+      timetag: stamp, fileInfos: [{fileId:'1'}, {fileId:'2'}, {fileId:'3'}],
+    });
+    await t.waitFor(() => assert.equal(sent.length, count+1), {timeout: 5000});
+    const request = getSealRequest('ae-inline');
+    assert.equal(request.files[0].source, 'indexed-message');
+    assert.equal(request.rows[0].overview, '【结算】#366558 海外项目 2026年10&11月.xlsx');
+    assert.equal(request.rows[0].sales, undefined);
+    assert.deepEqual(request.rows.map(row => row.overview),
+      ['【结算】#366558 海外项目 2026年10&11月.xlsx', '海外 2026.11 结算.pdf', '附件 3.docx']);
+    assert.equal(request.rows[0].project, '网易游戏');
+    assert.equal(queuedSealTriggers().length, queued);
+  });
+  await t.test('one AE command registers each attachment in order and queues the MPC once', async () => {
+    const count = sent.length;
+    const names = ['Z 合同.docx', 'A 对账函.pdf', 'Z 合同.docx'];
+    const fileInfos = names.map((name, index) => ({name, fileId:String(index + 1)}));
+    const extra = {fileInfo:fileInfos[0], fileInfos, attachments:fileInfos, fromName:'杨巨成'};
+    for (let n = 0; n < 2; n++) await deliver('ae-many', 'oa', '@盖章小能手 盖章 456789', extra);
+    await t.waitFor(() => assert.equal(sent.length, count + 2));
+    const request = getSealRequest('ae-many');
+    assert.deepEqual(request.rows.map(row => row.overview), names);
+    assert.deepEqual(request.rows.map(row => row.sales), [undefined, undefined, undefined]);
+    assert.ok(request.rows.every(row => row.project === '网易游戏'));
+    assert.deepEqual(queuedSealTriggers().filter(entry => entry.id === 'ae-many').map(entry => entry.codes), [['456789']]);
+    assert.ok(sent.slice(count).some(item => item.message.content.includes('共3条')));
   });
   const incomplete = original.split('客户：')[0].trim();
   for (const id of ['inline', 'multi']) {

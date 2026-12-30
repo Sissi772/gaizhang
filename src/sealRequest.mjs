@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { config } from "./config.mjs";
-import { sealPlainText, registrationAttachments, registrationCommand } from "./messages.mjs";
+import { isOaGroup, sealPlainText, registrationAttachments, registrationCommand } from "./messages.mjs";
 import { unwrapFabric } from "./json.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
 import {
@@ -71,6 +71,8 @@ export async function lookupInlineFile(anchor, invoke = invokePopoTool, sleep = 
   if (anchor.isPrivate || !group ||
       !id || !sender || !Number.isSafeInteger(timetag) || timetag < 1e12) return null;
 
+  const aeGroup = isOaGroup(anchor);
+  const attached = aeGroup ? registrationAttachments(anchor.raw || anchor) : [];
   const params = ["query=盖章小能手", "type=1", "page=0", "pageSize=20", "msgType=0",
     `sessionList=${JSON.stringify([group])}`, `timeStart=${timetag - 5000}`, `timeEnd=${timetag + 5000}`];
   // POPO may index the body first and add the filename later. Retry reads only.
@@ -121,24 +123,45 @@ export async function lookupInlineFile(anchor, invoke = invokePopoTool, sleep = 
       reason = body ? "no distinct filename" : "message body unavailable";
       continue;
     }
-    return indexedAttachment(body, indexed);
+    const match = indexedAttachments(body, indexed, aeGroup);
+    if (attached.length > 1 && (attached.length !== match.files.length ||
+        attached.some((file, index) => namedFile(file) && file.name !== match.files[index].name))) {
+      reason = "incomplete attachment index";
+      continue;
+    }
+    return match;
   }
   throw new Error(reason);
 }
 
-function indexedAttachment(body, indexed) {
+function indexedAttachments(body, indexed, aeGroup) {
   const suffix = indexed.slice(body.length);
   if (!indexed.startsWith(body) || !/^\s/u.test(suffix)) throw new Error("message body mismatch");
-  const name = suffix.trim();
-  if (!/^[^\\/:*?"<>|\r\n]{1,245}\.[a-z0-9]{1,10}$/i.test(name) || /\.[a-z0-9]{1,10}\s/i.test(name)) {
+  // Only the suffix from this message's own index can supply missing names.
+  // POPO separates file cards with whitespace. Keep spaces within names and dates.
+  const names = aeGroup
+    ? suffix.trim().split(/\s*\n\s*|(?<=\.(?:docx?|xlsx?|xlsm|pptx?|pdf|csv|txt|rtf|zip|rar|7z|png|jpe?g|ofd|wps|et|tiff?))\s+/i)
+    : [suffix.trim()];
+  if (names.some(name => !/^[^\\/:*?"<>|\r\n]{1,245}\.[a-z0-9]{1,10}$/i.test(name)) ||
+      (!aeGroup && /\.[a-z0-9]{1,10}\s/i.test(names[0]))) {
     throw new Error("ambiguous file suffix");
   }
   const command = registrationCommand({raw: {text: body}});
   if (command === null) throw new Error("missing registration command");
-  return { command, file: { name, fileId: "", source: "indexed-message" } };
+  const files = names.map(name => ({ name, fileId: "", source: "indexed-message" }));
+  return { command, file: files[0], files };
+}
+
+function namedFile(file) {
+  return Boolean(file?.name?.trim()) && file.name !== "未命名文件";
 }
 
 export function hasValidRegistrationSource(request) {
+  if (request.registrationSource === "ae-file") {
+    return !request.isPrivate && String(request.groupId) === String(config.groupTid) &&
+      Boolean(request.form?.project) && Array.isArray(request.files) && request.files.length > 0 &&
+      request.files.every(file => namedFile(file) && file.messageId === request.id);
+  }
   if (request.registrationSource === "text") return request.files?.length === 0;
   // Older registrations always stored the single attachment with its source UUID.
   return request.files?.length === 1 && request.files[0]?.messageId === request.id;
@@ -148,15 +171,21 @@ export function createSealRequest(anchor, command = registrationCommand(anchor),
   if (command === null) return null;
   const existing = getSealRequest(anchor.id);
   if (existing) return existing;
-  let form = parseRequestText(command);
+  const aeGroup = !anchor.isPrivate && isOaGroup(anchor);
+  let form = aeGroup ? { raw: command, project: "网易游戏" } : parseRequestText(command);
   let files = [];
-  if (form.missingFields) {
+  if (aeGroup || form.missingFields) {
     const candidates = suppliedFiles ?? registrationAttachments(anchor.raw || anchor);
-    if (candidates.length > 1) return { error: form.error + "多份文件请分条发送。" };
-    const file = candidates[0];
-    if (!file?.name || file.name === "未命名文件") return { ...form, needsFileLookup: true };
-    form = parseRequestText(command, file.name);
-    files = [{ ...file, messageId: anchor.id }];
+    if (!aeGroup && candidates.length > 1) return { error: (form.error || "") + "多份文件请分条发送。" };
+    if (!candidates.length || !candidates.every(namedFile)) {
+      if (aeGroup && candidates.length > 1) {
+        return { needsFileLookup: true, error: "部分盖章文件的名称未能确认，请核对后重新发送。" };
+      }
+      if (aeGroup) return { needsFileLookup: true, error: "未识别到盖章文件，请在同一条盖章消息中附上文件。" };
+      return { ...form, needsFileLookup: true };
+    }
+    if (!aeGroup) form = parseRequestText(command, candidates[0].name);
+    files = candidates.map(file => ({ ...file, messageId: anchor.id }));
   }
   if (form.error) return form;
   return upsertSealRequest({
@@ -169,7 +198,7 @@ export function createSealRequest(anchor, command = registrationCommand(anchor),
     sourceTime: anchor.timetag || 0,
     createdAt: new Date().toISOString(),
     status: "ready",
-    registrationSource: files.length ? "filename" : "text",
+    registrationSource: aeGroup ? "ae-file" : files.length ? "filename" : "text",
     files,
     notices: {},
   });
@@ -194,17 +223,24 @@ export async function finalizeSealRequest(requestId, { onComplete } = {}) {
   if (request?.status !== "ready" || !claimSealRequestRecord(requestId)) return request;
   try {
     const command = request.form;
-    if (!command?.fileType || typeof command.customer !== "string" || !hasValidRegistrationSource(request)) {
+    const aeFile = request.registrationSource === "ae-file";
+    if (!hasValidRegistrationSource(request) || (!aeFile && (!command?.fileType || typeof command.customer !== "string"))) {
       throw new Error("盖章需求字段或消息来源不完整");
     }
-    const { customer, fileType } = command;
-    const sales = await resolveSales(request, command, await resolveSalesOptions());
-    const rows = [{
-      overview: customer ? `${customer}-${fileType}` : fileType,
-      customer, fileType, sales,
-      originalFileName: request.files[0]?.name || "",
-      sourceMessageId: requestId,
-    }];
+    let rows;
+    if (aeFile) {
+      rows = request.files.map(file => ({
+        sourceMessageId: requestId, originalFileName: file.name,
+        overview: file.name, project: command.project,
+      }));
+    } else {
+      const { customer, fileType } = command;
+      const sales = await resolveSales(request, command, await resolveSalesOptions());
+      rows = [{
+        sourceMessageId: requestId, originalFileName: request.files[0]?.name || "",
+        customer, fileType, sales, overview: customer ? customer + "-" + fileType : fileType,
+      }];
+    }
     // After a crash during a live write, verify the table before retrying.
     const live = config.sealTable.enabled && !config.sealTable.dryRun;
     if (live) updateSealRequest(requestId, { status: "writing", rows });
@@ -212,7 +248,7 @@ export async function finalizeSealRequest(requestId, { onComplete } = {}) {
       ? await createSealRecords(rows)
       : { dryRun: true, disabled: true, success: 0, records: [], rows };
     const recordIds = (result.records || []).map((record) => record.recordId || record.id).filter(Boolean);
-    if (live && recordIds.length !== 1 && Number(result.success) !== 1) {
+    if (live && recordIds.length !== rows.length && Number(result.success) !== rows.length) {
       throw new Error("未确认盖章登记成功，请核对多维表");
     }
     const finalRequest = updateSealRequest(requestId, {
@@ -279,5 +315,11 @@ async function lookupSenderName(uid) {
 export function formatSealRequestFeedback({ rows, dryRun = false, disabled = false }) {
   const prefix = disabled ? "盖章需求登记功能未启用" : dryRun ? "测试模式：已生成盖章需求登记预览（未写入多维表）" : "该盖章需求已记录";
   const [row] = rows;
+  if (row.project) {
+    const titles = rows.length === 1 ? ["需求概述：" + row.overview]
+      : rows.map((item, index) => (index + 1) + ". " + item.overview);
+    const heading = rows.length === 1 ? prefix : prefix + "（共" + rows.length + "条）";
+    return [heading, ...titles, "项目：" + row.project].join("\n");
+  }
   return [prefix, `客户：${row.customer}`, `文件类型：${row.fileType}`, `销售：${row.sales || "未识别销售名称"}`].join("\n");
 }

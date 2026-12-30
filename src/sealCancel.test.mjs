@@ -23,13 +23,17 @@ test('quoted cancellation through the registration webhook', async t => {
     let data;
     switch (tool) {
       case 'popo_doc_field_list':
-        data = {fields:[{id:'title',name:'需求概述'}, {id:'sales', name:'销售', property:{options:[{name:'测试甲'},{name:'杨巨成'}]}}]};
+        data = {fields:[{id:'title',name:'需求概述'}, {id:'project',name:'项目',property:{options:[{name:'网易游戏'}]}}, {id:'sales', name:'销售', property:{options:[{name:'赵琪'},{name:'测试甲'},{name:'杨巨成'}]}}]};
         break;
       case 'popo_doc_record_batch_create': {
-        const recordId = 'r' + (++db.next);
-        const row = payload.records[0];
-        db.rows[recordId] = {title: row.title, sales: {name: row.sales, id:'option', color:2}};
-        data = {success:1,fail:0,records:[{recordId}]};
+        const records = payload.records.map(row => {
+          const recordId = 'r' + (++db.next);
+          db.rows[recordId] = {title: row.title};
+          if ('sales' in row) db.rows[recordId].sales = {name:row.sales, id:'option', color:2};
+          if (row.project) db.rows[recordId].project = {name:row.project};
+          return {recordId};
+        });
+        data = {success:records.length,fail:0,records};
         break;
       }
       case 'popo_doc_record_batch_get':
@@ -205,10 +209,46 @@ test('quoted cancellation through the registration webhook', async t => {
   await t.test('AE and newly joined groups can cancel only their own table records', async () => {
     for (const sessionId of ['oa', 'new-group']) {
       const id = 'form-' + sessionId;
-      assert.match(await reply(id, form, {sessionId}), /已记录/);
+      const ae = sessionId === 'oa';
+      const result = await reply(id, ae ? '@盖章小能手 盖章' : form, {sessionId, ...attachment});
+      assert.match(result, /已记录/);
+      const recordId = getSealRequest(id).recordIds[0];
+      const snapshot = load();
+      const row = snapshot.rows[recordId];
+      if (ae) {
+        assert.equal(result, '该盖章需求已记录\n需求概述：a.doc\n项目：网易游戏');
+        assert.equal(row.title,'a.doc');
+        assert.equal(row.sales,undefined);
+        assert.equal(row.project.name,'网易游戏');
+        row.project.name = '其他项目';
+        save(snapshot);
+        assert.match(await reply('mismatch-' + id, cancel, {...quote(id), sessionId}),/项目.*未取消/);
+        assert.ok(load().rows[recordId]);
+        row.project.name = '网易游戏';
+        save(snapshot);
+      } else {
+        assert.equal(row.title,'样例-报价单');
+        assert.equal(row.sales.name,'测试甲');
+        assert.equal(row.project,undefined);
+      }
       assert.match(await reply('wrong-' + id, cancel, {...quote(id), sessionId:'other'}), /未找到/);
       assert.equal(await reply('cancel-' + id, cancel, {...quote(id), sessionId}), '已取消');
       assert.equal(getSealRequest(id).status, 'cancelled');
     }
+  });
+  await t.test('AE table payload omits sales and preserves duplicate filenames as separate rows', async () => {
+    const names = ['B 结算.xlsx', 'A 对账函.pdf', 'B 结算.xlsx'];
+    const extra = {sessionId:'oa', attachments:names.map(name => ({file_name:name}))};
+    const text = '@盖章小能手 盖章 销售：杨巨成';
+    const result = await reply('ae-batch', text, extra);
+    assert.equal(result, ['该盖章需求已记录（共3条）', '1. B 结算.xlsx', '2. A 对账函.pdf', '3. B 结算.xlsx', '项目：网易游戏'].join('\n'));
+    const { recordIds } = getSealRequest('ae-batch');
+    const snapshot = load();
+    assert.equal(new Set(recordIds).size, 3);
+    assert.deepEqual(recordIds.map(id => snapshot.rows[id]), names.map(title => ({title, project:{name:'网易游戏'}})));
+    await deliver('ae-batch', text, extra);
+    assert.equal(load().next, snapshot.next);
+    assert.match(await reply('ae-batch-cancel', cancel, {...quote('ae-batch'), sessionId:'oa'}), /多份/);
+    assert.deepEqual(load().deletes, snapshot.deletes);
   });
 });

@@ -172,6 +172,10 @@ function matchesQuotedForm(message, request) {
     const filename = request.files[0]?.name;
     const body = filename && command.endsWith(filename) && /\s$/u.test(command.slice(0, -filename.length))
       ? command.slice(0, -filename.length).trimEnd() : command;
+    if (request.registrationSource === "ae-file") {
+      if (compact(body) !== compact(request.form.raw)) return false;
+      continue;
+    }
     const form = parseRequestText(body, filename);
     if (form.error) continue;
     if (form.customer !== request.form.customer || form.fileType !== request.form.fileType ||
@@ -190,18 +194,29 @@ export async function cancelSealRequest(message) {
     if (!inConversation(request, message)) return missing;
     if (request.status === "cancelled") return "已取消";
     if (request.status === "cancelling") return uncertain;
+    if (request.registrationSource === "ae-file" && request.rows?.length > 1) {
+      return "该消息包含多份盖章需求，请联系李卓军确认要取消的文件。";
+    }
     if (request.status !== "recorded" || request.result?.dryRun || request.recordIds?.length !== 1 ||
         !request.recordIds[0] || !hasValidRegistrationSource(request)) return missing;
     const row = request.rows?.[0];
-    if (request.rows?.length !== 1 || !row?.sales || !row.fileType || row.sourceMessageId !== id ||
-        request.form?.customer !== row.customer || request.form?.fileType !== row.fileType) return ambiguous;
+    if (request.rows?.length !== 1 || row?.sourceMessageId !== id) return ambiguous;
+    if (request.registrationSource === "ae-file") {
+      if (request.files.length !== 1 || !row.project || row.project !== request.form?.project ||
+          (row.sales && row.sales !== request.form?.sales) ||
+          row.overview !== request.files[0].name || row.originalFileName !== row.overview) return ambiguous;
+    } else if (!row.sales || !row.fileType || request.form?.customer !== row.customer || request.form?.fileType !== row.fileType) {
+      return ambiguous;
+    }
     if (!matchesQuotedForm(message, request)) return "引用内容与原登记信息不一致，未取消。";
     const outcome = await cancelTableRecord(request.recordIds[0], row, () => {
       if (!updateSealRequest(id, { status: "cancelling", cancelMessageId: message.id })) throw new Error("Request lost");
     });
     if (outcome === "preview") return "测试模式：已匹配盖章需求，未删除记录。";
     if (outcome === "missing") return missing;
-    if (outcome === "mismatch") return "销售、客户名称或文件类型与原需求不一致，未取消。";
+    if (outcome === "mismatch") return row.project
+      ? "文件名、销售或项目与原需求不一致，未取消。"
+      : "销售、客户名称或文件类型与原需求不一致，未取消。";
     if (outcome !== "cancelled") return uncertain;
     updateSealRequest(id, { status: "cancelled", cancelledAt: new Date().toISOString() });
     return "已取消";

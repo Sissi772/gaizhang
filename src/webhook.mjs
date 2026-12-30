@@ -129,7 +129,7 @@ async function checkGroupFile(message, command, missingFieldsReply) {
   try {
     const match = await lookupInlineFile(message);
     if (!match) return sendRegistrationReply(message, missingFieldsReply);
-    const request = createSealRequest(message, command, [match.file]);
+    const request = createSealRequest(message, command, match.files);
     return finishRegistration(message, request);
   } catch (error) {
     appendLog("SEAL_INLINE_FILE_CHECK_FAILED", { id: message.id, reason: error.message.split(":")[0].slice(0, 80) });
@@ -338,8 +338,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const tasks = [];
-    const oaTrigger = isOaGroup(message) && isSealTrigger(rawMessage);
-    if (config.sealTable.enabled && !oaTrigger) tasks.push(handleRegistrationMessage(message));
+    if (config.sealTable.enabled) tasks.push(handleRegistrationMessage(message));
     if (isOaGroup(message) && !isCancellation(message)) tasks.push(handleOaMessage(message));
     const results = await Promise.allSettled(tasks);
     for (const result of results) {
