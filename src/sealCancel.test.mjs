@@ -23,7 +23,7 @@ test('quoted cancellation through the registration webhook', async t => {
     let data;
     switch (tool) {
       case 'popo_doc_field_list':
-        data = {fields:[{id:'title',name:'需求概述'}, {id:'sales', name:'销售', property:{options:[{name:'测试甲'}]}}]};
+        data = {fields:[{id:'title',name:'需求概述'}, {id:'sales', name:'销售', property:{options:[{name:'测试甲'},{name:'杨巨成'}]}}]};
         break;
       case 'popo_doc_record_batch_create': {
         const recordId = 'r' + (++db.next);
@@ -41,7 +41,10 @@ test('quoted cancellation through the registration webhook', async t => {
         if (!db.keep) delete db.rows[payload.recordIds[0]];
         data = {success:1,fail:0};
         break;
-      case 'popo_message_search': data = {result_list: db.search}; break;
+      case 'popo_message_search':
+        db.searchCount = (db.searchCount || 0) + 1;
+        data = {result_list: db.search};
+        break;
       default: process.exit(3);
     }
     fs.writeFileSync('db.json', JSON.stringify(db));
@@ -86,7 +89,7 @@ test('quoted cancellation through the registration webhook', async t => {
   const attachment = {fileInfo:{name:'a.doc'},timetag:stamp};
   const quote = uuid => ({quoteInfo:{uuid}});
   await t.test('same fields in two rows delete only the quoted row, dedupe callbacks', async () => {
-    assert.match(await reply('one',form,attachment),/已记录/);
+    assert.match(await reply('one',form),/已记录/);
     assert.match(await reply('two',form,attachment),/已记录/);
     assert.equal(await reply('cancel1',form+' '+cancel,quote('two')), '已取消');
     await deliver('cancel1',form+' '+cancel,quote('two'));
@@ -109,7 +112,7 @@ test('quoted cancellation through the registration webhook', async t => {
     assert.equal(isCancellation({raw:{text:form,quoteInfo:{text:cancel}}}),false);
     assert.deepEqual(load().deletes,['r2']);
   });
-  await t.test('require all original fields, one file and a single saved ID',async () => {
+  await t.test('require all original fields, valid provenance and a single saved ID',async () => {
     const original = load();
     const request = getSealRequest('one');
     for (const [id, patch] of [['customer',{title:'其他-报价单'}],['kind',{title:'样例-对账单'}],['name',{sales:{name:'测试乙'}}]]) {
@@ -118,9 +121,9 @@ test('quoted cancellation through the registration webhook', async t => {
       assert.deepEqual(load().deletes,['r2']);
     }
     save(original);
-    updateSealRequest('one',{files:[]});
+    updateSealRequest('one',{registrationSource:undefined,files:[]});
     assert.match(await reply('noFile',cancel,quote('one')),/未找到/);
-    updateSealRequest('one',{files:request.files,recordIds:['r1','r2']});
+    updateSealRequest('one',{registrationSource:request.registrationSource,files:request.files,recordIds:['r1','r2']});
     assert.match(await reply('twoIds',cancel,quote('one')),/未找到/);
     updateSealRequest('one',{recordIds:request.recordIds});
     config.sealTable.dryRun = true;
@@ -130,7 +133,7 @@ test('quoted cancellation through the registration webhook', async t => {
   });
   await t.test('private cancellation with customer 无 uses sender-scoped ID',async () => {
     const dm = form.slice(1).replace('样例','无');
-    assert.match(await reply('one',dm,attachment,'private'),/已记录/);
+    assert.match(await reply('one',dm,{},'private'),/已记录/);
     const text = '盖章小能手，帮我取消盖章';
     assert.match(await reply('cancel3',text,{...quote('one'),from:'other@example.com'},'private'),/未找到/);
     assert.equal(await reply('cancel4',text,{quoteInfo:{msg_id:'one'}},'private'),'已取消');
@@ -170,5 +173,33 @@ test('quoted cancellation through the registration webhook', async t => {
     save({ ...load(), keep: false });
     assert.equal(await reply('dmWithName', '盖章小能手，帮我取消盖章', { quotedMsg }, 'private'), '已取消');
     assert.equal(load().deletes.at(-1), 'r6');
+  });
+  await t.test('a registration completed by filename still cancels by its original ID', async () => {
+    const partial = '@盖章小能手 盖章\n销售：测试甲\n客户：样例';
+    await reply('from-file',partial,{fileInfo:{name:'其他客户对账函.doc'}});
+    assert.equal(load().rows.r7.title,'样例-对账函');
+    assert.equal(await reply('cancel-file',cancel,{quoteInfo:{uuid:'from-file',content:partial}}),'已取消');
+    assert.equal(load().deletes.at(-1),'r7');
+  });
+  await t.test('complete group and DM forms write directly and cancel by message ID', async () => {
+    const text = '盖章小能手 盖章\n销售：杨巨成\n客户：江娱\n文件类型：报价单';
+    const expected = '该盖章需求已记录\n客户：江娱\n文件类型：报价单\n销售：杨巨成';
+    const before = load();
+    assert.equal(await reply('rich', '@盖章小能手 @' + text,
+      {timetag:stamp, fileInfo:{name:'另一客户合同.doc'}}), expected);
+    await deliver('separate','',{msgType:171,fileInfo:{name:'江娱报价单.doc'}});
+    assert.equal(await reply('plain','@' + text,{timetag:stamp}), expected);
+    assert.equal(await reply('dm',text,{timetag:stamp},'private'), expected);
+    const after = load();
+    assert.equal(after.next, before.next + 3);
+    assert.equal(after.searchCount, before.searchCount);
+    for (const id of ['r8','r9','r10']) {
+      assert.equal(after.rows[id].title,'江娱-报价单');
+      assert.equal(after.rows[id].sales.name,'杨巨成');
+    }
+    assert.equal(await reply('cancel-plain',cancel,quote('plain')),'已取消');
+    assert.equal(await reply('cancel-dm','盖章小能手 取消盖章',quote('dm'),'private'),'已取消');
+    assert.deepEqual(load().deletes.slice(-2),['r9','r10']);
+    assert.ok(load().rows.r8);
   });
 });

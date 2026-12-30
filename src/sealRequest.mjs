@@ -15,8 +15,27 @@ import { createSealRecords, getSalesOptions } from "./sealTable.mjs";
 
 const senderNameCache = new Map();
 
-export function parseRequestText(input) {
-  const raw = sealPlainText(input).split("[文件]", 1)[0].trim();
+const documentTypes = [
+  "报价单", "结算单", "对账单", "对账函", "合同书", "合同", "协议书", "协议", "发票", "收据",
+  "授权书", "委托书", "证明", "确认单", "订单", "采购单", "付款单", "收款单",
+  "invoice", "quotation", "quote", "statement", "agreement", "contract", "purchase order", "po",
+];
+
+function fileHints(name) {
+  const stem = name.replace(/\.[a-z0-9]{1,10}$/i, "").replace(/^盖章[\s_-]*/, "").trim();
+  const type = documentTypes.find(term => stem.toLowerCase().endsWith(term));
+  if (!type) return {};
+  const prefix = stem.slice(0, -type.length);
+  if (/^[a-z]/i.test(type) && /[a-z]$/i.test(prefix)) return {};
+  const customer = prefix.replace(/[\s_-]+$/, "");
+  return { customer, fileType: stem.slice(-type.length) };
+}
+
+export function parseRequestText(input, filename = "") {
+  // Some rich-text views append the file card to the last form field.
+  const raw = sealPlainText(input).split("[文件]", 1)[0]
+    .replace(/(?:^|\n)[^\n：:]*\.(?:docx?|xlsx?|pptx?|pdf|zip|png|jpe?g)\s*$/iu, "")
+    .replace(/[ \t]+[^\s：:]+\.(?:docx?|xlsx?|pptx?|pdf|zip|png|jpe?g)\s*$/iu, "").trim();
   const labels = /(?:^|[\s,，;；])(销售|客户名称|客户|文件类型)[ \t]*[:：]/gu;
   const matches = [...raw.matchAll(labels)];
   const fields = {};
@@ -27,9 +46,15 @@ export function parseRequestText(input) {
     if (key in fields) return { error: "每条消息请只填写一组销售、客户和文件类型，多份文件请分条发送。" };
     fields[key] = value;
   }
-  if (!fields.customer || !fields.fileType) {
-    return { error: "请填写“客户：客户名称”和“文件类型：单据类型”，无客户请写“客户：无”，并在同一条消息中附上一个盖章文件。" };
+  if (filename && (!fields.customer || !fields.fileType)) {
+    const hints = fileHints(filename);
+    fields.customer ||= hints.customer;
+    fields.fileType ||= hints.fileType;
   }
+  const missing = [];
+  if (!fields.customer) missing.push("客户（无客户请填“无”）");
+  if (!fields.fileType) missing.push("文件类型");
+  if (missing.length) return { missingFields: true, error: "请填写" + missing.join("和") + "。" };
   return {
     raw,
     customer: fields.customer === "无" ? "" : fields.customer,
@@ -73,26 +98,31 @@ export async function lookupInlineFile(anchor, invoke = invokePopoTool) {
     throw new Error("ambiguous file suffix");
   }
   const command = registrationCommand({raw: {text: body}});
-  if (command === null || parseRequestText(command).error) throw new Error("incomplete message body");
+  if (command === null) throw new Error("missing registration command");
   return { command, file: { name, fileId: "", source: "indexed-message" } };
 }
 
-export function createSealRequest(anchor, command = registrationCommand(anchor), files = registrationAttachments(anchor.raw || anchor)) {
+export function hasValidRegistrationSource(request) {
+  if (request.registrationSource === "text") return request.files?.length === 0;
+  // Older registrations always stored the single attachment with its source UUID.
+  return request.files?.length === 1 && request.files[0]?.messageId === request.id;
+}
+
+export function createSealRequest(anchor, command = registrationCommand(anchor), suppliedFiles) {
   if (command === null) return null;
   const existing = getSealRequest(anchor.id);
   if (existing) return existing;
-  if (files.length > 1) {
-    const prefix = anchor.isPrivate ? "以“盖章小能手”开头" : "@盖章小能手";
-    return { error: `每条消息只能附一个盖章文件。请分条发送，每条都${prefix}，填写客户和文件类型，并附上对应文件。` };
+  let form = parseRequestText(command);
+  let files = [];
+  if (form.missingFields) {
+    const candidates = suppliedFiles ?? registrationAttachments(anchor.raw || anchor);
+    if (candidates.length > 1) return { error: form.error + "多份文件请分条发送。" };
+    const file = candidates[0];
+    if (!file?.name || file.name === "未命名文件") return { ...form, needsFileLookup: true };
+    form = parseRequestText(command, file.name);
+    files = [{ ...file, messageId: anchor.id }];
   }
-  // Some POPO representations render the file card as a separate line.
-  const name = files[0]?.name;
-  const text = name && command.endsWith(name) && /\s$/u.test(command.slice(0, -name.length))
-    ? command.slice(0, -name.length).trimEnd()
-    : command.split("\n").filter(line => line.trim() !== name).join("\n");
-  const form = parseRequestText(text);
   if (form.error) return form;
-  if (!files.length) return { missingFile: true, error: "机器人未识别到本条消息的附件。请把一个文件附在需求消息中。若已附上，请联系李卓军核对。" };
   return upsertSealRequest({
     id: anchor.id,
     isPrivate: Boolean(anchor.isPrivate),
@@ -103,7 +133,8 @@ export function createSealRequest(anchor, command = registrationCommand(anchor),
     sourceTime: anchor.timetag || 0,
     createdAt: new Date().toISOString(),
     status: "ready",
-    files: [{ ...files[0], messageId: anchor.id }],
+    registrationSource: files.length ? "filename" : "text",
+    files,
     notices: {},
   });
 }
@@ -127,17 +158,16 @@ export async function finalizeSealRequest(requestId, { onComplete } = {}) {
   if (request?.status !== "ready" || !claimSealRequestRecord(requestId)) return request;
   try {
     const command = request.form;
-    const [file] = request.files;
-    if (!command?.fileType || typeof command.customer !== "string" || request.files.length !== 1 || file.messageId !== requestId) {
-      throw new Error("盖章需求字段或附件不完整");
+    if (!command?.fileType || typeof command.customer !== "string" || !hasValidRegistrationSource(request)) {
+      throw new Error("盖章需求字段或消息来源不完整");
     }
     const { customer, fileType } = command;
     const sales = await resolveSales(request, command, await resolveSalesOptions());
     const rows = [{
       overview: customer ? `${customer}-${fileType}` : fileType,
       customer, fileType, sales,
-      originalFileName: file.name,
-      sourceMessageId: file.messageId,
+      originalFileName: request.files[0]?.name || "",
+      sourceMessageId: requestId,
     }];
     // After a crash during a live write, verify the table before retrying.
     const live = config.sealTable.enabled && !config.sealTable.dryRun;

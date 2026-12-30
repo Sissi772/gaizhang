@@ -22,7 +22,8 @@ test('registration group receives its preview, OA and unrelated groups remain is
   const fakeCli = path.join(workspace, 'fabric.cjs');
   fs.writeFileSync(fakeCli, `
     const args = process.argv.slice(2);
-    const body = ${JSON.stringify(original)};
+    require('node:fs').appendFileSync('file-queries.txt', '1');
+    const body = ${JSON.stringify(original.split("客户：")[0].trim())};
     const stamp = ${stamp};
     const param = key => JSON.parse(args.find(v => v.startsWith(key+'=')).slice(key.length+1));
     const ids = ['inline', 'separate', 'multi', 'manual'];
@@ -64,7 +65,7 @@ test('registration group receives its preview, OA and unrelated groups remain is
   await deliver('test', 'test', caption, { fileInfo: {name: '江娱报价单.doc', fileId: 'abc'} });
   assert.equal(getSealRequest('other'), null);
   assert.equal(getSealRequest('oa'), null);
-  assert.equal(getSealRequest('test').files[0].name, '江娱报价单.doc');
+  assert.deepEqual(getSealRequest('test').files, []);
   await t.waitFor(() => assert.equal(sent.length, 1));
   assert.equal(sent[0].receiver, 'test');
   assert.match(sent[0].message.content, /测试模式.*\n客户：江娱\n文件类型：报价单\n销售：杨巨成/);
@@ -76,9 +77,20 @@ test('registration group receives its preview, OA and unrelated groups remain is
   assert.ok(sent.every(item => item.receiver === 'test'));
   assert.equal(getSealRequest('mpc'), null);
   assert.match(sent[2].message.content, /请填写/);
+  const queries = path.join(workspace, 'file-queries.txt');
+  await deliver('with-file', 'test', original, {timetag:stamp, fileInfo:{name:'别的公司合同.doc'}});
+  await deliver('previous-file', 'test', '', {msgType:171, fileInfo:{name:'江娱报价单.doc'}});
+  await deliver('text-only', 'test', original.replace('@盖章小能手 ', ''), {timetag:stamp});
+  await t.waitFor(() => assert.equal(sent.length, 5));
+  assert.equal(fs.existsSync(queries), false);
+  for (const id of ['with-file', 'text-only']) {
+    assert.equal(getSealRequest(id).rows[0].overview, '江娱-报价单');
+    assert.equal(getSealRequest(id).rows[0].sales, '杨巨成');
+    assert.deepEqual(getSealRequest(id).files, []);
+  }
   for (const id of ['inline', 'separate', 'multi', 'manual']) {
     const count = sent.length;
-    const text = original + (id === 'manual' ? ' 江娱报价单.doc' : '');
+    const text = original.split('客户：')[0].trim() + (id === 'manual' ? ' 江娱报价单.doc' : '');
     await deliver(id, 'test', text, {timetag: stamp});
     await deliver(id, 'test', text, {timetag: stamp});
     await t.waitFor(() => assert.equal(sent.length, count+1), {timeout: 5000});
@@ -88,7 +100,7 @@ test('registration group receives its preview, OA and unrelated groups remain is
       assert.equal(getSealRequest(id).rows[0].sales, '杨巨成');
     } else {
       assert.equal(getSealRequest(id), null);
-      assert.match(sent.at(-1).message.content, /未识别|无法核实|分条/);
+      assert.match(sent.at(-1).message.content, /请填写客户.*文件类型/);
     }
   }
 });

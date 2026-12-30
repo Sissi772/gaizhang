@@ -4,7 +4,7 @@ import { config } from "./config.mjs";
 import { unwrapFabric } from "./json.mjs";
 import { sealPlainText, registrationCommand } from "./messages.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
-import { parseRequestText } from "./sealRequest.mjs";
+import { hasValidRegistrationSource, parseRequestText } from "./sealRequest.mjs";
 import { cancelTableRecord } from "./sealTable.mjs";
 import {
   claimSealCancellation, releaseSealCancellation, getSealRequest, readState, updateSealRequest,
@@ -15,7 +15,7 @@ export function privateRequestId(sender, uuid) {
   return `dm-${createHash("sha256").update(key).digest("hex")}`;
 }
 
-const quoteHint = "请引用原来附有文件的盖章需求，再发送取消盖章。";
+const quoteHint = "请引用原来已登记的盖章需求，再发送取消盖章。";
 const missing = "未找到对应的盖章登记记录，无法取消。";
 const ambiguous = "无法唯一确认引用的盖章需求，请联系李卓军核对。";
 const uncertain = "暂时无法确认取消结果，请联系李卓军核对。";
@@ -94,6 +94,17 @@ async function indexedQuote(message) {
   return null;
 }
 
+function matchesIndexedText(indexed, body, request) {
+  if (indexed === body) return true;
+  if (!indexed.startsWith(body + " ")) return false;
+  const suffix = indexed.slice(body.length + 1);
+  if (request.registrationSource === "text") {
+    // A complete form skips file inspection. POPO may still index a file card.
+    return /^[^\\/:*?"<>|：\r\n]{1,245}\.[a-z0-9]{1,10}$/i.test(suffix);
+  }
+  return suffix === compact(request.files?.[0]?.name);
+}
+
 // A minute-only citation cannot distinguish repeated identical applications.
 // Resolve the original UUID from the group history, including failed attempts.
 async function resolveTimedQuote(message, quote) {
@@ -109,8 +120,7 @@ async function resolveTimedQuote(message, quote) {
       const time = quoteWindow(request.sourceTime)?.start ?? Date.parse(request.createdAt);
       if (!(time >= start && time < start + span)) return false;
       const original = compact(request.form?.raw);
-      const filename = compact(request.files?.[0]?.name);
-      return original === command || Boolean(filename && original + " " + filename === command);
+      return matchesIndexedText(command, original, request);
     });
     return requests.length === 1 ? requests[0].id : null;
   }
@@ -125,8 +135,7 @@ async function resolveTimedQuote(message, quote) {
   const [source] = candidates;
   const original = getSealRequest(source.msg_id);
   if (original && source.nfrom !== original.sender) return null;
-  if (original && compact(source.content) !== body &&
-      compact(source.content) !== body + " " + compact(original.files?.[0]?.name)) return null;
+  if (original && !matchesIndexedText(compact(source.content), body, original)) return null;
   return source.msg_id;
 }
 
@@ -161,10 +170,10 @@ function matchesQuotedForm(message, request) {
     if (typeof text !== "string" || /(?:…|\.\.\.)\s*$/u.test(text)) continue;
     const command = registrationCommand({ isPrivate: message.isPrivate, raw: { text } });
     if (!command) continue;
-    const filename = request.files[0].name;
+    const filename = request.files[0]?.name;
     const body = filename && command.endsWith(filename) && /\s$/u.test(command.slice(0, -filename.length))
       ? command.slice(0, -filename.length).trimEnd() : command;
-    const form = parseRequestText(body);
+    const form = parseRequestText(body, filename);
     if (form.error) continue;
     if (form.customer !== request.form.customer || form.fileType !== request.form.fileType ||
         form.sales !== request.form.sales) return false;
@@ -183,7 +192,7 @@ export async function cancelSealRequest(message) {
     if (request.status === "cancelled") return "已取消";
     if (request.status === "cancelling") return uncertain;
     if (request.status !== "recorded" || request.result?.dryRun || request.recordIds?.length !== 1 ||
-        !request.recordIds[0] || request.files?.length !== 1 || request.files[0].messageId !== id) return missing;
+        !request.recordIds[0] || !hasValidRegistrationSource(request)) return missing;
     const row = request.rows?.[0];
     if (request.rows?.length !== 1 || !row?.sales || !row.fileType || row.sourceMessageId !== id ||
         request.form?.customer !== row.customer || request.form?.fileType !== row.fileType) return ambiguous;

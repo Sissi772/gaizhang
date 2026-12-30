@@ -105,17 +105,17 @@ async function handleRegistrationMessage(message) {
   const command = registrationCommand(message);
   if (command === null) {
     if (needsPrivateWakeHint(message)) {
-      return sendRegistrationReply(message, "私聊登记请以“盖章小能手”开头，填写客户和文件类型，并附上一个盖章文件。");
+      return sendRegistrationReply(message, "私聊登记请以“盖章小能手”开头，填写客户和文件类型。");
     }
     return;
   }
   if (command.includes("加急")) return sendRegistrationReply(message);
   const request = createSealRequest(message, command);
-  if (request.missingFile && !message.isPrivate && message.timetag && message.sender) {
+  if (request.needsFileLookup && !message.isPrivate && message.timetag && message.sender) {
     // Keep the local SDK callback responsive while the search index catches up.
     if (!pendingFileChecks.has(message.id)) {
       pendingFileChecks.add(message.id);
-      void checkGroupFile(message, request.error).finally(() => pendingFileChecks.delete(message.id));
+      void checkGroupFile(message, command, request.error).finally(() => pendingFileChecks.delete(message.id));
     }
     return;
   }
@@ -124,15 +124,15 @@ async function handleRegistrationMessage(message) {
 
 const pendingFileChecks = new Set();
 
-async function checkGroupFile(message, missingFileReply) {
+async function checkGroupFile(message, command, missingFieldsReply) {
   try {
     const match = await lookupInlineFile(message);
-    if (!match) return sendRegistrationReply(message, missingFileReply);
-    const request = createSealRequest(message, match.command, [match.file]);
+    if (!match) return sendRegistrationReply(message, missingFieldsReply);
+    const request = createSealRequest(message, command, [match.file]);
     return finishRegistration(message, request);
   } catch (error) {
     appendLog("SEAL_INLINE_FILE_CHECK_FAILED", { id: message.id, reason: error.message.split(":")[0].slice(0, 80) });
-    return sendRegistrationReply(message, "机器人暂时无法核实这条消息的附件，登记未完成。若已附上文件，请联系李卓军核对。");
+    return sendRegistrationReply(message, missingFieldsReply);
   }
 }
 
