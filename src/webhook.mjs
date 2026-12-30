@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { isCancellation, cancelSealRequest, privateRequestId } from "./sealCancel.mjs";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -21,7 +21,7 @@ import {
 import { completionDedupeKey, completionMessage, processTrigger, processTriggerWithFileMessages, requestSubmit } from "./worker.mjs";
 import { hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent, claimSealRequestNotice, markSealRequestNoticeSent, releaseSealRequestNotice } from "./state.mjs";
 import { sendTeamImage, sendTeamText } from "./notify.mjs";
-import { createSealRequest, formatSealRequestFeedback, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
+import { createSealRequest, lookupInlineFile, formatSealRequestFeedback, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
 import { downloadMessageFile } from "./downloader.mjs";
 
 const scheduledTriggers = new Set();
@@ -77,17 +77,66 @@ function summarizeIncoming(payload, rawMessage) {
   };
 }
 
+async function handleCancellation(message) {
+  if (!claimTriggerAcknowledgement(message.id)) return;
+  let reply;
+  try {
+    reply = await cancelSealRequest(message);
+  } catch (error) {
+    appendLog("SEAL_CANCEL_FAILED", { id: message.id, reason: error.message.split(":")[0].slice(0, 80) });
+    reply = "暂时无法确认取消结果，请联系李卓军核对。";
+  }
+  try {
+    await sendTeamText(reply, message.isPrivate ? message.sender : message.sessionId);
+    markTriggerAcknowledged(message.id);
+  } catch (error) {
+    releaseTriggerAcknowledgement(message.id);
+    appendLog("SEAL_CANCEL_REPLY_FAILED", { id: message.id });
+  }
+}
+
 async function handleRegistrationMessage(message) {
+  if (isCancellation(message)) {
+    // The SDK callback must return before the CLI search and readback finish.
+    void handleCancellation(message).catch(() => appendLog("SEAL_CANCEL_ERROR", { id: message.id }));
+    return;
+  }
   if (hasUrgentSealKeywords(message.raw)) return sendRegistrationReply(message);
   const command = registrationCommand(message);
   if (command === null) {
     if (needsPrivateWakeHint(message)) {
-      return sendRegistrationReply(message, "私聊登记请以“盖章小能手”开头，填写客户和文件类型，并附上一个盖章文件。");
+      return sendRegistrationReply(message, "私聊登记请以“盖章小能手”开头，填写客户和文件类型。");
     }
     return;
   }
   if (command.includes("加急")) return sendRegistrationReply(message);
   const request = createSealRequest(message, command);
+  if (request.needsFileLookup && !message.isPrivate && message.timetag && message.sender) {
+    // Keep the local SDK callback responsive while the search index catches up.
+    if (!pendingFileChecks.has(message.id)) {
+      pendingFileChecks.add(message.id);
+      void checkGroupFile(message, command, request.error).finally(() => pendingFileChecks.delete(message.id));
+    }
+    return;
+  }
+  return finishRegistration(message, request);
+}
+
+const pendingFileChecks = new Set();
+
+async function checkGroupFile(message, command, missingFieldsReply) {
+  try {
+    const match = await lookupInlineFile(message);
+    if (!match) return sendRegistrationReply(message, missingFieldsReply);
+    const request = createSealRequest(message, command, [match.file]);
+    return finishRegistration(message, request);
+  } catch (error) {
+    appendLog("SEAL_INLINE_FILE_CHECK_FAILED", { id: message.id, reason: error.message.split(":")[0].slice(0, 80) });
+    return sendRegistrationReply(message, missingFieldsReply);
+  }
+}
+
+function finishRegistration(message, request) {
   if (request.error) return sendRegistrationReply(message, request.error);
   if (request.status === "ready") scheduleSealRequest(request, { onComplete: handleSealRequestCompletion });
 }
@@ -232,8 +281,7 @@ const server = http.createServer(async (req, res) => {
         Boolean(message.id) && isPrivateReceiver(message.sender);
       if (allowed) {
         message.isPrivate = true;
-        const key = JSON.stringify([message.sender, message.id]);
-        message.id = `dm-${createHash("sha256").update(key).digest("hex")}`;
+        message.id = privateRequestId(message.sender, message.id);
         appendLog("PRIVATE_EVENT", { id: message.id, msgType: rawMessage.msgType });
         await handleRegistrationMessage(message);
       } else if (local) {

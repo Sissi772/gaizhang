@@ -31,7 +31,7 @@ async function preview(anchor) {
 
 const form = '@盖章小能手\n客户：江娱\n文件类型：报价单';
 
-test('one card per embedded file for two successive messages from the same person', async () => {
+test('one card per complete form regardless of a rendered file line', async () => {
   const a = message('1', '@盖章小能手 盖章<br />销售：<a>杨巨成</a><br />客户：江娱<br />文件类型：报价单',
     {fileInfo: {name: '江娱报价单.doc'}});
   const b = message('2', '[富文本]', {notify: '@盖章小能手',
@@ -68,10 +68,10 @@ test('no sales match leaves the column unset and reports the missing name', asyn
   assert.match(formatSealRequestFeedback(event), /销售：未识别销售名称/);
 });
 
-test('missing fields and multiple forms require clarification even with a recognizable file', () => {
+test('unresolved fields and repeated labels require clarification', () => {
   for (const text of ['帮我给江娱报价单盖章','客户：江娱', '客户：\n文件类型：报价单', '文件类型：报价单',
     '客户：无\n文件类型：', '客户：无\n文件类型：报价单\n客户名称：江娱']) {
-    assert.ok(createSealRequest(message('bad', '@盖章小能手 ' + text)).error);
+    assert.ok(createSealRequest(message('bad', '@盖章小能手 ' + text, {fileInfo:null})).error);
     assert.equal(getSealRequest('bad'), null);
   }
   assert.ok(parseRequestText('江娱报价单.doc').error);
@@ -83,16 +83,16 @@ test('group registration needs a mention followed by the form or 盖章', () => 
   }
 });
 
-test('quoted files and filename text are not uploads', () => {
-  const anchor = message('quoted', form + '\n[文件]江娱报价单.doc', {fileInfo: null, quoteInfo: {fileName:'A.doc'}});
-  assert.match(createSealRequest(anchor).error, /附在/);
+test('quoted files and filename text cannot fill gaps', () => {
+  const anchor = message('quoted', '@盖章小能手 盖章\n[文件]江娱报价单.doc', {fileInfo: null, quoteInfo: {fileName:'A.doc'}});
+  assert.match(createSealRequest(anchor).error, /客户.*文件类型/);
 });
 
 test('mirror fields count once, two same-name files within one list count twice', () => {
   const one = {fileName:'A.pdf',fileId:'1'};
   assert.equal(registrationAttachments({fileInfo:one, files:[one], fileName:'A.pdf'}).length, 1);
   for (const files of [[one, {...one,fileId:'2'}],[{name:'A.pdf'},{name:'A.pdf'}]]) {
-    assert.match(createSealRequest(message('multi', form, {fileInfo:null,files})).error, /分条/);
+    assert.match(createSealRequest(message('multi', '@盖章小能手 盖章', {fileInfo:null,files})).error, /分条/);
   }
 });
 
@@ -119,4 +119,31 @@ test('restart only resumes complete ready forms in the configured group', async 
   assert.equal(getSealRequest('uncertain').status, 'writing');
   assert.equal(getSealRequest('elsewhere').status, 'ready');
   assert.match(warning.mock.calls[0].arguments[0], /uncertain/);
+});
+
+test('complete form never accesses attachments, even on replay', async () => {
+  const anchor = message('without-read', form + '\n销售：杨巨成');
+  Object.defineProperty(anchor.raw, 'fileInfo', {get() { throw Error('unexpected attachment read'); }});
+  const result = await preview(anchor);
+  assert.equal(result.rows[0].overview, '江娱-报价单');
+  assert.equal(result.rows[0].sales, '杨巨成');
+  assert.equal(createSealRequest(anchor).status, 'recorded');
+});
+
+test('filename fills only missing fields, respecting explicit 无 and sender priority', async () => {
+  const cases = [
+    ['销售：杨巨成', '盖章NAILERCO INC 对账函.doc', 'NAILERCO INC-对账函'],
+    ['客户：江娱', '其他客户-报价单.doc', '江娱-报价单'],
+    ['客户：无', '江娱对账单.pdf', '对账单'],
+    ['文件类型：结算单', '江娱报价单.doc', '江娱-结算单'],
+    ['客户：\n文件类型：报价单', '江娱报价单.doc', '江娱-报价单'],
+  ];
+  for (const [id, [text, name, overview]] of cases.entries()) {
+    const event = await preview(message('fallback-' + id, '@盖章小能手 盖章\n' + text, {fileInfo: {name}}));
+    assert.equal(event.rows[0].overview, overview);
+    assert.equal(event.rows[0].sales, id === 0 ? '杨巨成' : '李卓军');
+    assert.equal(event.rows[0].originalFileName, name);
+  }
+  assert.match(parseRequestText('文件类型：报价单', '报价单.doc').error, /客户/);
+  assert.match(parseRequestText('客户：江娱', '扫描件.pdf').error, /文件类型/);
 });

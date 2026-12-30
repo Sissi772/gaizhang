@@ -79,21 +79,27 @@ test('private registration through the local bridge', async t => {
     assert.match(replies.get(bob), /客户：\n文件类型：报价单\n销售：李卓军/);
     assert.match(replies.get('test'), /客户：江娱\n文件类型：报价单\n销售：李卓军/);
   });
-  await t.test('separate attachments cannot fill gaps in either channel, each prompt is sent once', async () => {
+  await t.test('text is sufficient in both channels, even with zero or multiple attachments', async () => {
     const count = sent.length;
     const before = requests().length;
     for (const channel of ['private','group']) {
       const extra = {sessionId:'test'};
-      const text = channel === 'group' ? '@' + form : form;
+      const text = (channel === 'group' ? '@' : '') + form + '\n销售：杨巨成';
       await deliver(bob,'before','',{...extra,...attachment}, channel);
-      for (let i=0; i<2; i++) await deliver(bob,'missing',text,extra,channel);
-      assert.match(sent.at(-1).message.content, /附在/);
-      await deliver(bob,'after','',{...extra,...attachment},channel);
+      for (let i=0; i<2; i++) await deliver(bob,'text-only',text,extra,channel);
       await deliver(bob,'multi',text,{...extra,files:[{name:'A'},{name:'B'}]},channel);
-      assert.match(sent.at(-1).message.content, /分条/);
     }
-    assert.equal(sent.length, count+4);
-    assert.equal(requests().length, before);
+    await t.waitFor(() => assert.equal(sent.length, count + 4));
+    assert.equal(requests().length, before + 4);
+    for (const {message} of sent.slice(count)) assert.match(message.content, /客户：江娱\n文件类型：报价单\n销售：杨巨成/);
+  });
+  await t.test('missing private fields use the current filename or ask for missing text', async () => {
+    const count = sent.length;
+    await deliver(bob,'partial',wake+' 客户：江娱',{fileInfo:{name:'有道结算单.doc'}});
+    await t.waitFor(() => assert.equal(sent.length, count + 1));
+    assert.match(sent.at(-1).message.content, /客户：江娱\n文件类型：结算单/);
+    await deliver(bob,'incomplete',wake+' 客户：江娱');
+    assert.equal(sent.at(-1).message.content, '请填写文件类型。');
   });
   await t.test('urgent keywords in the same message reply once without a registration or reminder', async () => {
     const before = requests().length;

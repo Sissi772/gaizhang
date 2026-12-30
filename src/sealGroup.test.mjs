@@ -15,6 +15,31 @@ test('registration group receives its preview, OA and unrelated groups remain is
     SEAL_TABLE_DRY_RUN: 'true', SEAL_TABLE_SALES_OPTIONS: '杨巨成',
     POPO_OPEN_ACCESS_TOKEN: 'offline', POPO_ROBOT_SEND_URL: 'https://offline.invalid/send',
   });
+  const original = '@盖章小能手 @盖章小能手 盖章\n销售：杨巨成\n客户：江娱\n文件类型：报价单';
+  const stamp = 1798500000000;
+  // Simulate the two POPO views of the same rich message, including a
+  // neighbouring file from the same sender which must never be selected.
+  const fakeCli = path.join(workspace, 'fabric.cjs');
+  fs.writeFileSync(fakeCli, `
+    const args = process.argv.slice(2);
+    require('node:fs').appendFileSync('file-queries.txt', '1');
+    const body = ${JSON.stringify(original.split("客户：")[0].trim())};
+    const stamp = ${stamp};
+    const param = key => JSON.parse(args.find(v => v.startsWith(key+'=')).slice(key.length+1));
+    const ids = ['inline', 'separate', 'multi', 'manual'];
+    const names = [' 江娱报价单.doc', '', ' A.doc B.doc', ''];
+    const row = id => ({uuid:id, nfrom:'sender', context:body+(id==='manual'?' 江娱报价单.doc':'')});
+    if (args[2] === 'popo_message_search') {
+      const result_list = ids.map((id,i) => ({msg_id:id,nfrom:'sender',session_id:'test',sessionType:3,
+        t_msg:stamp,content:row(id).context.replaceAll('盖章小能手','<HLT>盖章小能手</HLT>')+names[i]}));
+      console.log(JSON.stringify({data:{result_list}}));
+    } else if (args[2] === 'popo_message_context') {
+      const target = param('sessionMsg')[0].uuids[0];
+      const contextInfo = [[{uuid:'previous',nfrom:'sender',context:'A.doc'},row(target)]];
+      console.log(JSON.stringify({data:{msgContext:[{sessionId:'test',contextInfo}]}}));
+    } else process.exit(1);
+  `);
+  process.env.POPO_FABRIC_CLI = fakeCli;
   const sent = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url, 'https://offline.invalid/send');
@@ -40,7 +65,7 @@ test('registration group receives its preview, OA and unrelated groups remain is
   await deliver('test', 'test', caption, { fileInfo: {name: '江娱报价单.doc', fileId: 'abc'} });
   assert.equal(getSealRequest('other'), null);
   assert.equal(getSealRequest('oa'), null);
-  assert.equal(getSealRequest('test').files[0].name, '江娱报价单.doc');
+  assert.deepEqual(getSealRequest('test').files, []);
   await t.waitFor(() => assert.equal(sent.length, 1));
   assert.equal(sent[0].receiver, 'test');
   assert.match(sent[0].message.content, /测试模式.*\n客户：江娱\n文件类型：报价单\n销售：杨巨成/);
@@ -52,4 +77,30 @@ test('registration group receives its preview, OA and unrelated groups remain is
   assert.ok(sent.every(item => item.receiver === 'test'));
   assert.equal(getSealRequest('mpc'), null);
   assert.match(sent[2].message.content, /请填写/);
+  const queries = path.join(workspace, 'file-queries.txt');
+  await deliver('with-file', 'test', original, {timetag:stamp, fileInfo:{name:'别的公司合同.doc'}});
+  await deliver('previous-file', 'test', '', {msgType:171, fileInfo:{name:'江娱报价单.doc'}});
+  await deliver('text-only', 'test', original.replace('@盖章小能手 ', ''), {timetag:stamp});
+  await t.waitFor(() => assert.equal(sent.length, 5));
+  assert.equal(fs.existsSync(queries), false);
+  for (const id of ['with-file', 'text-only']) {
+    assert.equal(getSealRequest(id).rows[0].overview, '江娱-报价单');
+    assert.equal(getSealRequest(id).rows[0].sales, '杨巨成');
+    assert.deepEqual(getSealRequest(id).files, []);
+  }
+  for (const id of ['inline', 'separate', 'multi', 'manual']) {
+    const count = sent.length;
+    const text = original.split('客户：')[0].trim() + (id === 'manual' ? ' 江娱报价单.doc' : '');
+    await deliver(id, 'test', text, {timetag: stamp});
+    await deliver(id, 'test', text, {timetag: stamp});
+    await t.waitFor(() => assert.equal(sent.length, count+1), {timeout: 5000});
+    if (id === 'inline') {
+      assert.equal(getSealRequest(id).files[0].name, '江娱报价单.doc');
+      assert.equal(getSealRequest(id).rows[0].overview, '江娱-报价单');
+      assert.equal(getSealRequest(id).rows[0].sales, '杨巨成');
+    } else {
+      assert.equal(getSealRequest(id), null);
+      assert.match(sent.at(-1).message.content, /请填写客户.*文件类型/);
+    }
+  }
 });

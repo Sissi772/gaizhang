@@ -72,6 +72,8 @@ def as_payload(event):
             "robotIds": getattr(data, "robot_ids", []),
             "quoteInfo": getattr(data, "quote_info", None),
             "quoteInfos": getattr(data, "quote_infos", []),
+            "quotedMsg": getattr(data, "quoted_msg", None) or getattr(data, "quotedMsg", None),
+            "quoteUuid": getattr(data, "quote_uuid", "") or getattr(data, "quote_msg_id", ""),
             "fileInfo": getattr(data, "file_info", None),
             "fileName": getattr(data, "file_name", ""),
             "fileId": getattr(data, "file_id", ""),
