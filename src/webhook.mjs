@@ -21,7 +21,7 @@ import {
 import { completionDedupeKey, completionMessage, processTrigger, processTriggerWithFileMessages, requestSubmit } from "./worker.mjs";
 import { hasHandled, markHandled, recentMessagesFor, recordRecentMessage, queueSealTrigger, claimCompletion, markCompletionSent, releaseCompletionClaim, claimTriggerAcknowledgement, markTriggerAcknowledged, releaseTriggerAcknowledgement, claimSubmissionNotice, markSubmissionNoticeSent, claimSealRequestNotice, markSealRequestNoticeSent, releaseSealRequestNotice } from "./state.mjs";
 import { sendTeamImage, sendTeamText } from "./notify.mjs";
-import { createSealRequest, formatSealRequestFeedback, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
+import { createSealRequest, lookupInlineFile, formatSealRequestFeedback, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
 import { downloadMessageFile } from "./downloader.mjs";
 
 const scheduledTriggers = new Set();
@@ -88,6 +88,32 @@ async function handleRegistrationMessage(message) {
   }
   if (command.includes("加急")) return sendRegistrationReply(message);
   const request = createSealRequest(message, command);
+  if (request.missingFile && !message.isPrivate && message.timetag && message.sender) {
+    // Keep the local SDK callback responsive while the search index catches up.
+    if (!pendingFileChecks.has(message.id)) {
+      pendingFileChecks.add(message.id);
+      void checkGroupFile(message, request.error).finally(() => pendingFileChecks.delete(message.id));
+    }
+    return;
+  }
+  return finishRegistration(message, request);
+}
+
+const pendingFileChecks = new Set();
+
+async function checkGroupFile(message, missingFileReply) {
+  try {
+    const match = await lookupInlineFile(message);
+    if (!match) return sendRegistrationReply(message, missingFileReply);
+    const request = createSealRequest(message, match.command, [match.file]);
+    return finishRegistration(message, request);
+  } catch (error) {
+    appendLog("SEAL_INLINE_FILE_CHECK_FAILED", { id: message.id, reason: error.message.split(":")[0].slice(0, 80) });
+    return sendRegistrationReply(message, "机器人暂时无法核实这条消息的附件，登记未完成。若已附上文件，请联系李卓军核对。");
+  }
+}
+
+function finishRegistration(message, request) {
   if (request.error) return sendRegistrationReply(message, request.error);
   if (request.status === "ready") scheduleSealRequest(request, { onComplete: handleSealRequestCompletion });
 }

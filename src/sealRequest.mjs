@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { config } from "./config.mjs";
 import { sealPlainText, registrationAttachments, registrationCommand } from "./messages.mjs";
 import { unwrapFabric } from "./json.mjs";
@@ -37,20 +38,61 @@ export function parseRequestText(input) {
   };
 }
 
-export function createSealRequest(anchor, command = registrationCommand(anchor)) {
+// POPO indexes the embedded file after the message body. The context API
+// returns the body alone. Only compare representations of the same UUID.
+export async function lookupInlineFile(anchor, invoke = invokePopoTool) {
+  const { sessionId, sender, id, timetag } = anchor;
+  const group = String(sessionId || "");
+  if (anchor.isPrivate || !config.sealGroupTids.includes(group) || group === String(config.groupTid) ||
+      !id || !sender || !Number.isSafeInteger(timetag) || timetag < 1e12) return null;
+
+  const params = ["query=盖章小能手", "type=1", "page=0", "pageSize=20", "msgType=0",
+    `sessionList=${JSON.stringify([group])}`, `timeStart=${timetag - 5000}`, `timeEnd=${timetag + 5000}`];
+  let hit;
+  for (const wait of [0, 1500, 3500]) {
+    if (wait) await delay(wait);
+    const search = unwrapFabric(await invoke("popo_message_search", params, 10000));
+    if (!Array.isArray(search?.result_list)) throw new Error("search unavailable");
+    hit = search.result_list.find(row => String(row.session_id) === group &&
+      row.msg_id === id && row.nfrom === sender && Math.abs(Number(row.t_msg) - timetag) <= 5000);
+    if (hit) break;
+  }
+  if (!hit) throw new Error("message not indexed");
+  const sessionMsg = [{ sessionId: group, sessionType: hit.sessionType, uuids: [id], msgTime: [hit.t_msg] }];
+  const detail = unwrapFabric(await invoke("popo_message_context", [`sessionMsg=${JSON.stringify(sessionMsg)}`], 10000));
+  const session = detail?.msgContext?.find(item => String(item.sessionId) === group);
+  const original = session?.contextInfo?.flat().find(row => row.uuid === id && row.nfrom === sender);
+  const body = sealPlainText(original?.context);
+  const indexed = sealPlainText(hit.content);
+  if (!body || !indexed) throw new Error("message body unavailable");
+  if (indexed === body) return null;
+  const suffix = indexed.slice(body.length);
+  if (!indexed.startsWith(body) || !/^\s/u.test(suffix)) throw new Error("message body mismatch");
+  const name = suffix.trim();
+  if (!/^[^\\/:*?"<>|\r\n]{1,245}\.[a-z0-9]{1,10}$/i.test(name) || /\.[a-z0-9]{1,10}\s/i.test(name)) {
+    throw new Error("ambiguous file suffix");
+  }
+  const command = registrationCommand({raw: {text: body}});
+  if (command === null || parseRequestText(command).error) throw new Error("incomplete message body");
+  return { command, file: { name, fileId: "", source: "indexed-message" } };
+}
+
+export function createSealRequest(anchor, command = registrationCommand(anchor), files = registrationAttachments(anchor.raw || anchor)) {
   if (command === null) return null;
   const existing = getSealRequest(anchor.id);
   if (existing) return existing;
-  const files = registrationAttachments(anchor.raw || anchor);
   if (files.length > 1) {
     const prefix = anchor.isPrivate ? "以“盖章小能手”开头" : "@盖章小能手";
     return { error: `每条消息只能附一个盖章文件。请分条发送，每条都${prefix}，填写客户和文件类型，并附上对应文件。` };
   }
   // Some POPO representations render the file card as a separate line.
-  const text = command.split("\n").filter(line => line.trim() !== files[0]?.name).join("\n");
+  const name = files[0]?.name;
+  const text = name && command.endsWith(name) && /\s$/u.test(command.slice(0, -name.length))
+    ? command.slice(0, -name.length).trimEnd()
+    : command.split("\n").filter(line => line.trim() !== name).join("\n");
   const form = parseRequestText(text);
   if (form.error) return form;
-  if (!files.length) return { error: "请将一个盖章文件附在这条需求消息中，连同完整信息一起重新发送。" };
+  if (!files.length) return { missingFile: true, error: "机器人未识别到本条消息的附件。请把一个文件附在需求消息中。若已附上，请联系李卓军核对。" };
   return upsertSealRequest({
     id: anchor.id,
     isPrivate: Boolean(anchor.isPrivate),
