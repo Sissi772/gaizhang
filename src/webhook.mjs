@@ -12,7 +12,6 @@ import {
   hasUrgentSealKeywords,
   isPrivateReceiver,
   isSealTrigger,
-  registrationAttachments,
   registrationCommand,
   needsPrivateWakeHint,
   isUrgentSealTrigger,
@@ -339,9 +338,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const tasks = [];
-    const oaTrigger = isOaGroup(message) && isSealTrigger(rawMessage);
-    const oaTriggerHasFiles = oaTrigger && registrationAttachments(rawMessage).length > 0;
-    if (config.sealTable.enabled && (!oaTrigger || oaTriggerHasFiles)) {
+    if (config.sealTable.enabled && !isOaGroup(message)) {
       tasks.push(handleRegistrationMessage(message));
     }
     if (isOaGroup(message) && !isCancellation(message)) tasks.push(handleOaMessage(message));
