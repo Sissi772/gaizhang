@@ -338,8 +338,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const tasks = [];
-    const oaTrigger = isOaGroup(message) && isSealTrigger(rawMessage);
-    if (config.sealTable.enabled && !oaTrigger) tasks.push(handleRegistrationMessage(message));
+    if (config.sealTable.enabled) tasks.push(handleRegistrationMessage(message));
     if (isOaGroup(message) && !isCancellation(message)) tasks.push(handleOaMessage(message));
     const results = await Promise.allSettled(tasks);
     for (const result of results) {

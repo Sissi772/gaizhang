@@ -57,6 +57,12 @@ export async function getSalesOptions() {
   return options.map((option) => String(option?.name || option?.id || "").trim()).filter(Boolean);
 }
 
+function projectFieldId(fields) {
+  const project = findField(fields, "项目");
+  if (!project) throw new Error("目标多维表缺少“项目”字段");
+  return fieldId(project);
+}
+
 export async function createSealRecords(rows) {
   if (!rows.length) return { success: 0, records: [], dryRun: true, rows };
   if (config.sealTable.dryRun) {
@@ -67,16 +73,18 @@ export async function createSealRecords(rows) {
       dryRun: true,
       schemaResolved: false,
       rows,
-      payloadPreview: rows.map((row) => ({ 需求概述: row.overview, ...(row.sales ? { 销售: row.sales } : {}) })),
+      payloadPreview: rows.map((row) => ({ 需求概述: row.overview, ...(row.sales ? { 销售: row.sales } : {}), ...(row.project ? { 项目: row.project } : {}) })),
     };
   }
-  const { overview, sales } = await getSealTableFields();
+  const { overview, sales, fields } = await getSealTableFields();
+  const projectId = rows.some(row => row.project) ? projectFieldId(fields) : null;
   const records = rows.map((row) => {
     const overviewId = fieldId(overview);
     const salesId = fieldId(sales);
     if (!overviewId) throw new Error("目标多维表的“需求概述”字段缺少 fieldId");
     const data = { [overviewId]: row.overview };
     if (row.sales && salesId) data[salesId] = row.sales;
+    if (row.project) data[projectId] = row.project;
     return data;
   });
   const response = await invokePopoTool("popo_doc_record_batch_create", [
@@ -86,18 +94,19 @@ export async function createSealRecords(rows) {
   const data = unwrapFabric(response) || {};
   const created = Array.isArray(data?.records) ? data.records : [];
   const recordIds = created.map((record) => record.recordId || record.id).filter(Boolean);
+  if (projectId && recordIds.length !== records.length) throw new Error("海外AE登记缺少记录 ID，请核对多维表");
   if (recordIds.length) {
     const readbackResponse = await invokePopoTool("popo_doc_record_batch_get", [
       ...tableParams(),
-      `payload=${JSON.stringify({ recordIds, selectFields: [fieldId(overview), fieldId(sales)].filter(Boolean) })}`,
+      `payload=${JSON.stringify({ recordIds, selectFields: [fieldId(overview), fieldId(sales), projectId].filter(Boolean) })}`,
     ]);
     const readbackData = unwrapFabric(readbackResponse);
     const readback = Array.isArray(readbackData) ? readbackData : readbackData?.records || [];
-    verifyReadback(readback, records, fieldId(overview), fieldId(sales));
+    verifyReadback(readback, records, fieldId(overview), fieldId(sales), projectId);
   }
   return { ...data, records: created, dryRun: false, rows, fields: { overview, sales } };
 }
-function verifyReadback(readback, expectedRecords, overviewId, salesId) {
+function verifyReadback(readback, expectedRecords, overviewId, salesId, projectId) {
   if (readback.length !== expectedRecords.length) {
     throw new Error(`多维表回读记录数量不一致，预期 ${expectedRecords.length}，实际 ${readback.length}`);
   }
@@ -105,7 +114,8 @@ function verifyReadback(readback, expectedRecords, overviewId, salesId) {
   for (const expected of expectedRecords) {
     const matched = actual.some((item) => (
       item?.[overviewId] === expected[overviewId] &&
-      (!expected[salesId] || (item?.[salesId]?.name ?? item?.[salesId]) === expected[salesId])
+      (!expected[salesId] || (item?.[salesId]?.name ?? item?.[salesId]) === expected[salesId]) &&
+      (!projectId || !expected[projectId] || (item?.[projectId]?.name ?? item?.[projectId]) === expected[projectId])
     ));
     if (!matched) throw new Error("多维表回读校验失败，字段值与写入值不一致");
   }
@@ -135,13 +145,14 @@ async function cancellationCall(tool, payload) {
 }
 
 export async function cancelTableRecord(recordId, row, beforeDelete) {
-  const { overview, sales } = await getSealTableFields({ forceRefresh: true });
+  const { overview, sales, fields } = await getSealTableFields({ forceRefresh: true });
+  const projectId = row.project ? projectFieldId(fields) : null;
   const overviewId = fieldId(overview);
   const salesId = fieldId(sales);
   const recordIds = [recordId];
   async function read() {
     const result = await cancellationCall("popo_doc_record_batch_get", {
-      recordIds, selectFields: [overviewId, salesId],
+      recordIds, selectFields: [overviewId, salesId, projectId].filter(Boolean),
     });
     const records = Array.isArray(result) ? result : result?.records;
     if (!Array.isArray(records)) throw new Error("Invalid cancellation readback");
@@ -151,7 +162,8 @@ export async function cancelTableRecord(recordId, row, beforeDelete) {
   if (records.length !== 1 || (records[0].recordId || records[0].id) !== recordId) return "missing";
   const data = records[0].data || records[0];
   const salesName = data[salesId]?.name ?? data[salesId];
-  const expected = row.customer ? `${row.customer}-${row.fileType}` : row.fileType;
+  const expected = row.project ? row.originalFileName : (row.customer ? row.customer + "-" + row.fileType : row.fileType);
+  if (projectId && (data[projectId]?.name ?? data[projectId]) !== row.project) return "mismatch";
   if (data[overviewId] !== expected || salesName !== row.sales) return "mismatch";
   if (config.dryRun || config.sealTable.dryRun || !config.sealTable.enabled) return "preview";
   beforeDelete();

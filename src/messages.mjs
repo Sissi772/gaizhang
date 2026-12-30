@@ -67,12 +67,17 @@ const privateWake = "盖章小能手";
 const shortForm = /^盖章(?:小助手)?(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])/u;
 const formLabel = /(?:销售|客户(?:名称)?|文件类型)[ \t]*[:：]/u;
 
-function registrationTexts(raw) {
+function registrationTexts(raw, allowAeCaption = false) {
   const fileEvent = Number(raw.msgType || raw.msg_type) === 171 || raw.msgToken === "[文件]";
   return [raw.text, raw.content, raw.context, raw.notify, raw.msg]
     .filter(value => typeof value === "string")
     .map(sealPlainText)
-    .filter(text => text && (!fileEvent || formLabel.test(text)));
+    .filter(text => {
+      if (!text || !fileEvent || formLabel.test(text)) return Boolean(text);
+      // File events can carry an explicit AE command alongside the file name.
+      return allowAeCaption && afterBotMention(text) !== null &&
+        !registrationAttachments(raw).some(file => sealPlainText(file.name) === text);
+    });
 }
 
 export function needsPrivateWakeHint(message) {
@@ -84,7 +89,8 @@ export function needsPrivateWakeHint(message) {
 export function registrationCommand(message) {
   let best = null;
   let bestScore = -1;
-  for (const text of registrationTexts(message.raw || message)) {
+  const aeGroup = !message.isPrivate && isOaGroup(message);
+  for (const text of registrationTexts(message.raw || message, aeGroup)) {
     let command;
     if (message.isPrivate) {
       if (!text.startsWith(privateWake)) continue;

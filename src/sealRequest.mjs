@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { config } from "./config.mjs";
-import { sealPlainText, registrationAttachments, registrationCommand } from "./messages.mjs";
+import { isOaGroup, sealPlainText, registrationAttachments, registrationCommand } from "./messages.mjs";
 import { unwrapFabric } from "./json.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
 import {
@@ -138,7 +138,15 @@ function indexedAttachment(body, indexed) {
   return { command, file: { name, fileId: "", source: "indexed-message" } };
 }
 
+const aeDefaults = { sales: "赵琪", project: "网易游戏" };
+
 export function hasValidRegistrationSource(request) {
+  if (request.registrationSource === "ae-file") {
+    return !request.isPrivate && String(request.groupId) === String(config.groupTid) &&
+      Boolean(request.form?.sales && request.form.project) &&
+      request.files?.length === 1 && request.files[0]?.messageId === request.id &&
+      Boolean(request.files[0].name?.trim()) && request.files[0].name !== "未命名文件";
+  }
   if (request.registrationSource === "text") return request.files?.length === 0;
   // Older registrations always stored the single attachment with its source UUID.
   return request.files?.length === 1 && request.files[0]?.messageId === request.id;
@@ -148,14 +156,18 @@ export function createSealRequest(anchor, command = registrationCommand(anchor),
   if (command === null) return null;
   const existing = getSealRequest(anchor.id);
   if (existing) return existing;
-  let form = parseRequestText(command);
+  const aeGroup = !anchor.isPrivate && isOaGroup(anchor);
+  let form = aeGroup ? { raw: command, ...aeDefaults } : parseRequestText(command);
   let files = [];
-  if (form.missingFields) {
+  if (aeGroup || form.missingFields) {
     const candidates = suppliedFiles ?? registrationAttachments(anchor.raw || anchor);
-    if (candidates.length > 1) return { error: form.error + "多份文件请分条发送。" };
+    if (candidates.length > 1) return { error: (form.error || "") + "多份文件请分条发送。" };
     const file = candidates[0];
-    if (!file?.name || file.name === "未命名文件") return { ...form, needsFileLookup: true };
-    form = parseRequestText(command, file.name);
+    if (!file?.name?.trim() || file.name === "未命名文件") {
+      if (aeGroup) return { needsFileLookup: true, error: "未识别到盖章文件，请在同一条盖章消息中附上文件。" };
+      return { ...form, needsFileLookup: true };
+    }
+    if (!aeGroup) form = parseRequestText(command, file.name);
     files = [{ ...file, messageId: anchor.id }];
   }
   if (form.error) return form;
@@ -169,7 +181,7 @@ export function createSealRequest(anchor, command = registrationCommand(anchor),
     sourceTime: anchor.timetag || 0,
     createdAt: new Date().toISOString(),
     status: "ready",
-    registrationSource: files.length ? "filename" : "text",
+    registrationSource: aeGroup ? "ae-file" : files.length ? "filename" : "text",
     files,
     notices: {},
   });
@@ -194,17 +206,20 @@ export async function finalizeSealRequest(requestId, { onComplete } = {}) {
   if (request?.status !== "ready" || !claimSealRequestRecord(requestId)) return request;
   try {
     const command = request.form;
-    if (!command?.fileType || typeof command.customer !== "string" || !hasValidRegistrationSource(request)) {
+    const aeFile = request.registrationSource === "ae-file";
+    if (!hasValidRegistrationSource(request) || (!aeFile && (!command?.fileType || typeof command.customer !== "string"))) {
       throw new Error("盖章需求字段或消息来源不完整");
     }
-    const { customer, fileType } = command;
-    const sales = await resolveSales(request, command, await resolveSalesOptions());
-    const rows = [{
-      overview: customer ? `${customer}-${fileType}` : fileType,
-      customer, fileType, sales,
-      originalFileName: request.files[0]?.name || "",
-      sourceMessageId: requestId,
-    }];
+    const originalFileName = request.files[0]?.name || "";
+    const row = { originalFileName, sourceMessageId: requestId };
+    if (aeFile) {
+      Object.assign(row, { overview: originalFileName, sales: command.sales, project: command.project });
+    } else {
+      const { customer, fileType } = command;
+      const sales = await resolveSales(request, command, await resolveSalesOptions());
+      Object.assign(row, { customer, fileType, sales, overview: customer ? customer + "-" + fileType : fileType });
+    }
+    const rows = [row];
     // After a crash during a live write, verify the table before retrying.
     const live = config.sealTable.enabled && !config.sealTable.dryRun;
     if (live) updateSealRequest(requestId, { status: "writing", rows });
@@ -279,5 +294,8 @@ async function lookupSenderName(uid) {
 export function formatSealRequestFeedback({ rows, dryRun = false, disabled = false }) {
   const prefix = disabled ? "盖章需求登记功能未启用" : dryRun ? "测试模式：已生成盖章需求登记预览（未写入多维表）" : "该盖章需求已记录";
   const [row] = rows;
+  if (row.project) {
+    return [prefix, "需求概述：" + row.overview, "销售：" + row.sales, "项目：" + row.project].join("\n");
+  }
   return [prefix, `客户：${row.customer}`, `文件类型：${row.fileType}`, `销售：${row.sales || "未识别销售名称"}`].join("\n");
 }
