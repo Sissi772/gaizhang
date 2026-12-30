@@ -94,7 +94,10 @@ export async function createSealRecords(rows) {
   const data = unwrapFabric(response) || {};
   const created = Array.isArray(data?.records) ? data.records : [];
   const recordIds = created.map((record) => record.recordId || record.id).filter(Boolean);
-  if (projectId && recordIds.length !== records.length) throw new Error("海外AE登记缺少记录 ID，请核对多维表");
+  if (projectId && (recordIds.length !== records.length || new Set(recordIds).size !== records.length ||
+      Number(data.fail) > 0 || (data.success != null && Number(data.success) !== records.length))) {
+    throw new Error("海外AE登记返回的记录数量或 ID 异常，请核对多维表");
+  }
   if (recordIds.length) {
     const readbackResponse = await invokePopoTool("popo_doc_record_batch_get", [
       ...tableParams(),
@@ -112,12 +115,14 @@ function verifyReadback(readback, expectedRecords, overviewId, salesId, projectI
   }
   const actual = readback.map((record) => record.data || record);
   for (const expected of expectedRecords) {
-    const matched = actual.some((item) => (
+    const matched = actual.findIndex((item) => (
       item?.[overviewId] === expected[overviewId] &&
-      (!expected[salesId] || (item?.[salesId]?.name ?? item?.[salesId]) === expected[salesId]) &&
+      ((!projectId && !expected[salesId]) ||
+        (item?.[salesId]?.name ?? item?.[salesId] ?? "") === (expected[salesId] ?? "")) &&
       (!projectId || !expected[projectId] || (item?.[projectId]?.name ?? item?.[projectId]) === expected[projectId])
     ));
-    if (!matched) throw new Error("多维表回读校验失败，字段值与写入值不一致");
+    if (matched < 0) throw new Error("多维表回读校验失败，字段值与写入值不一致");
+    actual.splice(matched, 1);
   }
 }
 
@@ -164,7 +169,7 @@ export async function cancelTableRecord(recordId, row, beforeDelete) {
   const salesName = data[salesId]?.name ?? data[salesId];
   const expected = row.project ? row.originalFileName : (row.customer ? row.customer + "-" + row.fileType : row.fileType);
   if (projectId && (data[projectId]?.name ?? data[projectId]) !== row.project) return "mismatch";
-  if (data[overviewId] !== expected || salesName !== row.sales) return "mismatch";
+  if (data[overviewId] !== expected || (salesName || "") !== (row.sales || "")) return "mismatch";
   if (config.dryRun || config.sealTable.dryRun || !config.sealTable.enabled) return "preview";
   beforeDelete();
   const result = await cancellationCall("popo_doc_record_batch_delete", { recordIds });

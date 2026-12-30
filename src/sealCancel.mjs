@@ -194,14 +194,18 @@ export async function cancelSealRequest(message) {
     if (!inConversation(request, message)) return missing;
     if (request.status === "cancelled") return "已取消";
     if (request.status === "cancelling") return uncertain;
+    if (request.registrationSource === "ae-file" && request.rows?.length > 1) {
+      return "该消息包含多份盖章需求，请联系李卓军确认要取消的文件。";
+    }
     if (request.status !== "recorded" || request.result?.dryRun || request.recordIds?.length !== 1 ||
         !request.recordIds[0] || !hasValidRegistrationSource(request)) return missing;
     const row = request.rows?.[0];
-    if (request.rows?.length !== 1 || !row?.sales || row.sourceMessageId !== id) return ambiguous;
+    if (request.rows?.length !== 1 || row?.sourceMessageId !== id) return ambiguous;
     if (request.registrationSource === "ae-file") {
-      if (!row.project || row.project !== request.form?.project || row.sales !== request.form?.sales ||
+      if (request.files.length !== 1 || !row.project || row.project !== request.form?.project ||
+          (row.sales && row.sales !== request.form?.sales) ||
           row.overview !== request.files[0].name || row.originalFileName !== row.overview) return ambiguous;
-    } else if (!row.fileType || request.form?.customer !== row.customer || request.form?.fileType !== row.fileType) {
+    } else if (!row.sales || !row.fileType || request.form?.customer !== row.customer || request.form?.fileType !== row.fileType) {
       return ambiguous;
     }
     if (!matchesQuotedForm(message, request)) return "引用内容与原登记信息不一致，未取消。";
