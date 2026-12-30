@@ -68,7 +68,7 @@ export function parseRequestText(input, filename = "") {
 export async function lookupInlineFile(anchor, invoke = invokePopoTool, sleep = delay) {
   const { sessionId, sender, id, timetag } = anchor;
   const group = String(sessionId || "");
-  if (anchor.isPrivate || !config.sealGroupTids.includes(group) || group === String(config.groupTid) ||
+  if (anchor.isPrivate || !group ||
       !id || !sender || !Number.isSafeInteger(timetag) || timetag < 1e12) return null;
 
   const params = ["query=盖章小能手", "type=1", "page=0", "pageSize=20", "msgType=0",

@@ -17,7 +17,7 @@ def event(text, **extra):
 class PrivateBridgeTest(unittest.TestCase):
     def setUp(self):
         self.sent = []
-        patcher = patch.multiple(bridge, PRIVATE_ENABLED=True, ALLOWED_GROUPS={"test"},
+        patcher = patch.multiple(bridge, PRIVATE_ENABLED=True, TABLE_ENABLED=True, GROUP_TID="oa",
                                  post_payload=lambda b: self.sent.append(json.loads(b)))
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -64,6 +64,17 @@ class PrivateBridgeTest(unittest.TestCase):
         bridge.forward(event("@盖章小能手 取消盖章", msg_type=211, session_id="test",
                              quoted_msg=[{"content": "form", "time": "2026-01-01 10:04"}]))
         self.assertEqual(self.sent[-1]["eventData"]["quotedMsg"][0]["content"], "form")
+
+    def test_group_commands_and_oa_files(self):
+        for group in ("oa", "unknown"):
+            bridge.forward(event("[富文本]", msg_type=1, session_id=group,
+                                 content="<p>@<span>盖章小能手</span> 盖章 123456</p>"))
+        bridge.forward(event("附件.xlsx", msg_type=171, session_id="unknown"))
+        bridge.forward(event("@盖章小能手 盖章", msg_type=1, session_id=""))
+        with patch.object(bridge, "TABLE_ENABLED", False):
+            bridge.forward(event("@盖章小能手 盖章", msg_type=1, session_id="unknown"))
+            bridge.forward(event("附件.xlsx", msg_type=171, session_id="oa"))
+        self.assertEqual([p["eventData"]["sessionId"] for p in self.sent], ["oa", "unknown", "oa"])
 
     def test_isolation(self):
         bridge.forward_private(event("普通聊天", msg_type=1))

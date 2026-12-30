@@ -122,13 +122,15 @@ test('private registration through the local bridge', async t => {
     assert.equal(requests().length, before);
     assert.equal(sent.length, count + cases.length);
   });
-  await t.test('separate messages, quotes, file names and unrelated groups do not combine keywords', async () => {
+  await t.test('urgent keywords must occur in one text and work in new groups', async () => {
     const count = sent.length;
     await deliver(bob, 'word1', '请联系盖章小能手');
     await deliver(bob, 'word2', '加急', {quoteInfo: {text: '盖章小能手'}});
     await deliver(bob, 'word3', '[文件] 盖章小能手加急.doc', {msgType: 171});
-    await deliver(bob, 'word4', '盖章小能手 加急', {sessionId: 'other'}, 'group');
     assert.equal(sent.length, count);
+    await deliver(bob, 'word4', '盖章小能手 加急', {sessionId: 'other'}, 'group');
+    assert.equal(sent.length, count + 1);
+    assert.equal(sent.at(-1).receiver, 'other');
   });
   await t.test('OA group can receive a keyword reply without an MPC number', async () => {
     const count = sent.length;

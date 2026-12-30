@@ -6,7 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { test } from 'node:test';
 
-test('registration group receives its preview, OA and unrelated groups remain isolated', async (t) => {
+test('all groups register, only the AE group queues OA tasks', async (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), 'seal-group-'));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
   Object.assign(process.env, {
@@ -26,6 +26,13 @@ test('registration group receives its preview, OA and unrelated groups remain is
     const body = ${JSON.stringify(original.split("客户：")[0].trim())};
     const stamp = ${stamp};
     const param = key => JSON.parse(args.find(v => v.startsWith(key+'=')).slice(key.length+1));
+    if (args[2] === 'popo_message_search' && !args.some(value => value.startsWith('sessionList='))) {
+      const result_list = ['oa', 'other', 'test', ''].map(group => ({
+        session_id: group, msg_id: 'poll-' + group, content: '@盖章小能手 盖章 12345678', t_msg: Date.now(),
+      }));
+      console.log(JSON.stringify({data:{result_list}}));
+      process.exit(0);
+    }
     const ids = ['inline', 'separate', 'multi', 'manual'];
     const names = [' 江娱报价单.doc', '', ' A.doc B.doc', ''];
     const row = id => ({uuid:id, nfrom:'sender', context:body+(id==='manual'?' 江娱报价单.doc':'')});
@@ -52,7 +59,7 @@ test('registration group receives its preview, OA and unrelated groups remain is
     return { listen() {} };
   });
   await import('./webhook.mjs');
-  const { getSealRequest } = await import('./state.mjs');
+  const { getSealRequest, readState, queuedSealTriggers } = await import('./state.mjs');
   async function deliver(uuid, sessionId, text, extra = {}) {
     const eventData = { uuid, sessionId, text, from: 'sender', ...extra };
     const req = Readable.from([Buffer.from(JSON.stringify({eventData}))]);
@@ -60,11 +67,7 @@ test('registration group receives its preview, OA and unrelated groups remain is
     await receive(req, { writeHead() { return this; }, end() {} });
   }
   const caption = '@盖章小能手 销售：杨巨成 客户：江娱 文件类型：报价单';
-  await deliver('other', 'other', caption);
-  await deliver('oa', 'oa', caption);
   await deliver('test', 'test', caption, { fileInfo: {name: '江娱报价单.doc', fileId: 'abc'} });
-  assert.equal(getSealRequest('other'), null);
-  assert.equal(getSealRequest('oa'), null);
   assert.deepEqual(getSealRequest('test').files, []);
   await t.waitFor(() => assert.equal(sent.length, 1));
   assert.equal(sent[0].receiver, 'test');
@@ -88,6 +91,47 @@ test('registration group receives its preview, OA and unrelated groups remain is
     assert.equal(getSealRequest(id).rows[0].sales, '杨巨成');
     assert.deepEqual(getSealRequest(id).files, []);
   }
+  const both = original.replace('@盖章小能手 盖章', '盖章 12345678');
+  await deliver('empty', '', both);
+  await deliver('other', 'other', both);
+  await deliver('oa', 'oa', both);
+  await deliver('oa', 'oa', both);
+  await deliver('no-code', 'oa', original.replace('江娱', '江娱2026'));
+  await deliver('after-hours', 'oa', caption, { timetag: Date.parse('2026-12-30T23:30:00+08:00') });
+  await t.waitFor(() => assert.equal(sent.length, 10));
+  assert.equal(getSealRequest('empty'), null);
+  for (const id of ['other', 'oa', 'no-code', 'after-hours']) {
+    assert.equal(getSealRequest(id).status, 'recorded');
+    assert.equal(getSealRequest(id).groupId, id === 'other' ? 'other' : 'oa');
+  }
+  assert.deepEqual(queuedSealTriggers().map(item => [item.id, item.codes]), [['oa', ['12345678']]]);
+  assert.ok(readState().recentMessages.every(item => item.sessionId === 'oa'));
+  assert.equal(sent.filter(item => item.receiver === 'other').length, 1);
+  assert.equal(sent.filter(item => item.message.content === '稍等哦，当晚六点提交').length, 1);
+  assert.equal(fs.existsSync(queries), false);
+  const missing = '@盖章小能手 盖章 87654321';
+  await deliver('oa-missing', 'oa', missing);
+  await deliver('oa-missing', 'oa', missing);
+  assert.equal(sent.length, 12);
+  assert.ok(sent.slice(-2).some(item => item.message.content.includes('请填写')));
+  assert.ok(sent.slice(-2).some(item => item.message.content.includes('六点提交')));
+  assert.equal(queuedSealTriggers().length, 2);
+  const { config } = await import('./config.mjs');
+  config.sealTable.enabled = false;
+  await deliver('disabled-other', 'other', both);
+  await deliver('disabled-oa', 'oa', both);
+  assert.equal(sent.length, 13);
+  assert.equal(getSealRequest('disabled-oa'), null);
+  assert.equal(getSealRequest('disabled-other'), null);
+  assert.equal(queuedSealTriggers().at(-1).id, 'disabled-oa');
+  config.sealTable.enabled = true;
+  await t.test('OA polling rejects other groups and missing source IDs', async () => {
+    const { searchRecentSealTriggers, isOaGroup } = await import('./messages.mjs');
+    assert.equal(isOaGroup({sessionId:'other', raw:{session_id:'oa'}}), false);
+    const triggers = await searchRecentSealTriggers();
+    assert.deepEqual(triggers.map(item => item.id), ['poll-oa']);
+    assert.ok(readState().recentMessages.every(item => item.sessionId === 'oa'));
+  });
   const incomplete = original.split('客户：')[0].trim();
   for (const id of ['inline', 'multi']) {
     const count = sent.length;

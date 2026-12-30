@@ -202,4 +202,13 @@ test('quoted cancellation through the registration webhook', async t => {
     assert.deepEqual(load().deletes.slice(-2),['r9','r10']);
     assert.ok(load().rows.r8);
   });
+  await t.test('AE and newly joined groups can cancel only their own table records', async () => {
+    for (const sessionId of ['oa', 'new-group']) {
+      const id = 'form-' + sessionId;
+      assert.match(await reply(id, form, {sessionId}), /已记录/);
+      assert.match(await reply('wrong-' + id, cancel, {...quote(id), sessionId:'other'}), /未找到/);
+      assert.equal(await reply('cancel-' + id, cancel, {...quote(id), sessionId}), '已取消');
+      assert.equal(getSealRequest(id).status, 'cancelled');
+    }
+  });
 });
