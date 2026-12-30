@@ -8,6 +8,6 @@
     "webhook": "node src/webhook.mjs",
     "check": "node src/check.mjs",
     "ws": "python src/popo_ws.py",
-    "test:seal": "node --test src/sealRequest.test.mjs src/sealGroup.test.mjs src/sealPrivate.test.mjs"
+    "test:seal": "node --test src/sealRequest.test.mjs src/sealGroup.test.mjs src/sealPrivate.test.mjs src/sealCancel.test.mjs"
   }
 }

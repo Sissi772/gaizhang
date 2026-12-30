@@ -105,7 +105,7 @@ function verifyReadback(readback, expectedRecords, overviewId, salesId) {
   for (const expected of expectedRecords) {
     const matched = actual.some((item) => (
       item?.[overviewId] === expected[overviewId] &&
-      (!expected[salesId] || item?.[salesId] === expected[salesId])
+      (!expected[salesId] || (item?.[salesId]?.name ?? item?.[salesId]) === expected[salesId])
     ));
     if (!matched) throw new Error("多维表回读校验失败，字段值与写入值不一致");
   }
@@ -119,3 +119,44 @@ export function resetSealTableSchemaCache() {
 
 
 
+
+// Cancellation is bound to the record ID saved by the original registration.
+// Reject business-level errors even if the CLI process itself exited normally.
+async function cancellationCall(tool, payload) {
+  let data = await invokePopoTool(tool, [...tableParams(), `payload=${JSON.stringify(payload)}`]);
+  for (let i = 0; i < 8 && data && typeof data === "object"; i++) {
+    if (data.ok === false || (typeof data.status === "number" && data.status !== 1)) {
+      throw new Error(`Cancellation API failed: ${tool}`);
+    }
+    if (!("data" in data)) break;
+    data = data.data;
+  }
+  return data;
+}
+
+export async function cancelTableRecord(recordId, row, beforeDelete) {
+  const { overview, sales } = await getSealTableFields({ forceRefresh: true });
+  const overviewId = fieldId(overview);
+  const salesId = fieldId(sales);
+  const recordIds = [recordId];
+  async function read() {
+    const result = await cancellationCall("popo_doc_record_batch_get", {
+      recordIds, selectFields: [overviewId, salesId],
+    });
+    const records = Array.isArray(result) ? result : result?.records;
+    if (!Array.isArray(records)) throw new Error("Invalid cancellation readback");
+    return records;
+  }
+  const records = await read();
+  if (records.length !== 1 || (records[0].recordId || records[0].id) !== recordId) return "missing";
+  const data = records[0].data || records[0];
+  const salesName = data[salesId]?.name ?? data[salesId];
+  const expected = row.customer ? `${row.customer}-${row.fileType}` : row.fileType;
+  if (data[overviewId] !== expected || salesName !== row.sales) return "mismatch";
+  if (config.dryRun || config.sealTable.dryRun || !config.sealTable.enabled) return "preview";
+  beforeDelete();
+  const result = await cancellationCall("popo_doc_record_batch_delete", { recordIds });
+  if (result?.success !== 1 || result.fail !== 0) throw new Error("Unconfirmed cancellation");
+  if ((await read()).length) throw new Error("Record remains after cancellation");
+  return "cancelled";
+}

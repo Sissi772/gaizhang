@@ -88,6 +88,14 @@ function releaseFileLock(namespace, key) {
   try { fs.unlinkSync(claimPath); } catch (error) { if (error.code !== "ENOENT") throw error; }
 }
 
+export function claimSealCancellation(id) {
+  return claimFileLock("seal-cancel", id);
+}
+
+export function releaseSealCancellation(id) {
+  releaseFileLock("seal-cancel", id);
+}
+
 export function claimBatchLock(triggerId) {
   return claimFileLock("batch", triggerId);
 }

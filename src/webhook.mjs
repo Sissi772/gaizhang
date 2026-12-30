@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { isCancellation, cancelSealRequest, privateRequestId } from "./sealCancel.mjs";
 import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
@@ -77,7 +77,30 @@ function summarizeIncoming(payload, rawMessage) {
   };
 }
 
+async function handleCancellation(message) {
+  if (!claimTriggerAcknowledgement(message.id)) return;
+  let reply;
+  try {
+    reply = await cancelSealRequest(message);
+  } catch (error) {
+    appendLog("SEAL_CANCEL_FAILED", { id: message.id, reason: error.message.split(":")[0].slice(0, 80) });
+    reply = "暂时无法确认取消结果，请联系李卓军核对。";
+  }
+  try {
+    await sendTeamText(reply, message.isPrivate ? message.sender : message.sessionId);
+    markTriggerAcknowledged(message.id);
+  } catch (error) {
+    releaseTriggerAcknowledgement(message.id);
+    appendLog("SEAL_CANCEL_REPLY_FAILED", { id: message.id });
+  }
+}
+
 async function handleRegistrationMessage(message) {
+  if (isCancellation(message)) {
+    // The SDK callback must return before the CLI search and readback finish.
+    void handleCancellation(message).catch(() => appendLog("SEAL_CANCEL_ERROR", { id: message.id }));
+    return;
+  }
   if (hasUrgentSealKeywords(message.raw)) return sendRegistrationReply(message);
   const command = registrationCommand(message);
   if (command === null) {
@@ -258,8 +281,7 @@ const server = http.createServer(async (req, res) => {
         Boolean(message.id) && isPrivateReceiver(message.sender);
       if (allowed) {
         message.isPrivate = true;
-        const key = JSON.stringify([message.sender, message.id]);
-        message.id = `dm-${createHash("sha256").update(key).digest("hex")}`;
+        message.id = privateRequestId(message.sender, message.id);
         appendLog("PRIVATE_EVENT", { id: message.id, msgType: rawMessage.msgType });
         await handleRegistrationMessage(message);
       } else if (local) {
