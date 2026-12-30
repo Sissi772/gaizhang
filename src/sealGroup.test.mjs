@@ -88,11 +88,11 @@ test('registration group receives its preview, OA and unrelated groups remain is
     assert.equal(getSealRequest(id).rows[0].sales, '杨巨成');
     assert.deepEqual(getSealRequest(id).files, []);
   }
-  for (const id of ['inline', 'separate', 'multi', 'manual']) {
+  const incomplete = original.split('客户：')[0].trim();
+  for (const id of ['inline', 'multi']) {
     const count = sent.length;
-    const text = original.split('客户：')[0].trim() + (id === 'manual' ? ' 江娱报价单.doc' : '');
-    await deliver(id, 'test', text, {timetag: stamp});
-    await deliver(id, 'test', text, {timetag: stamp});
+    await deliver(id, 'test', incomplete, {timetag: stamp});
+    await deliver(id, 'test', incomplete, {timetag: stamp});
     await t.waitFor(() => assert.equal(sent.length, count+1), {timeout: 5000});
     if (id === 'inline') {
       assert.equal(getSealRequest(id).files[0].name, '江娱报价单.doc');
@@ -103,4 +103,13 @@ test('registration group receives its preview, OA and unrelated groups remain is
       assert.match(sent.at(-1).message.content, /请填写客户.*文件类型/);
     }
   }
+  const count = sent.length;
+  for (const id of ['separate', 'manual']) {
+    const text = incomplete + (id === 'manual' ? ' 江娱报价单.doc' : '');
+    await deliver(id, 'test', text, {timetag: stamp});
+    await deliver(id, 'test', text, {timetag: stamp});
+  }
+  await t.waitFor(() => assert.equal(sent.length, count+2), {timeout: 55000});
+  for (const id of ['separate', 'manual']) assert.equal(getSealRequest(id), null);
+  for (const entry of sent.slice(count)) assert.match(entry.message.content, /请填写客户.*文件类型/);
 });

@@ -10,10 +10,11 @@ process.env.SEAL_TABLE_ENABLED = 'true';
 process.env.SEAL_TABLE_DRY_RUN = 'true';
 process.env.SEAL_TABLE_SALES_OPTIONS = '杨巨成|魏琳昌|李卓军';
 process.env.WORKSPACE = tempDir;
+process.env.POPO_SEAL_GROUP_TID = 'test-group';
 
 after(() => fs.rmSync(tempDir, { recursive: true, force: true }));
 const { normalizeMessage, registrationCommand, registrationAttachments } = await import('./messages.mjs');
-const { createSealRequest, finalizeSealRequest, formatSealRequestFeedback, parseRequestText, restoreSealRequestSchedules } = await import('./sealRequest.mjs');
+const { createSealRequest, lookupInlineFile, finalizeSealRequest, formatSealRequestFeedback, parseRequestText, restoreSealRequestSchedules } = await import('./sealRequest.mjs');
 const { getSealRequest, updateSealRequest } = await import('./state.mjs');
 
 function message(id, text, extra = {}) {
@@ -146,4 +147,39 @@ test('filename fills only missing fields, respecting explicit 无 and sender pri
   }
   assert.match(parseRequestText('文件类型：报价单', '报价单.doc').error, /客户/);
   assert.match(parseRequestText('客户：江娱', '扫描件.pdf').error, /文件类型/);
+});
+
+test('empty labels: a late filename and transient search/context failures still yield one card', async () => {
+  const body = '@盖章小能手      盖章\n销售：杨巨成\n客户：\n文件类型：';
+  const anchor = message('delayed', body, {fileInfo: null, timetag: 1798500000000});
+  const command = registrationCommand(anchor);
+  assert.equal(createSealRequest(anchor, command).needsFileLookup, true);
+  const hit = {session_id: anchor.sessionId, sessionType: 3, nfrom: anchor.sender,
+    msg_id: anchor.id, t_msg: anchor.timetag, content: body.replace('盖章小能手','<HLT>盖章小能手</HLT>')};
+  let searches = 0;
+  let contexts = 0;
+  const invoke = async tool => {
+    if (tool === 'popo_message_search') {
+      searches++;
+      if (searches === 1) throw new Error('timeout');
+      if (searches === 2) return {result_list: [{...hit, msg_id:'neighbour', content:hit.content+' 其他公司合同.doc'}]};
+      if (searches === 3) return {result_list: [hit]};
+      return {result_list: [{...hit, content:hit.content+' 江娱报价单.doc'}]};
+    }
+    assert.equal(tool, 'popo_message_context');
+    if (++contexts === 1) throw new Error('context timeout');
+    return {msgContext: [{sessionId: anchor.sessionId, contextInfo: [[
+      {uuid: anchor.id, nfrom: anchor.sender, context: body},
+    ]]}]};
+  };
+  const waits = [];
+  const match = await lookupInlineFile(anchor, invoke, async ms => waits.push(ms));
+  assert.equal(searches, 5);
+  assert.equal(contexts, 2);
+  assert.equal(waits.length, 4);
+  assert.equal(match.file.name, '江娱报价单.doc');
+  const request = createSealRequest(anchor, command, [match.file]);
+  assert.equal(request.status, 'ready');
+  const event = await preview(anchor);
+  assert.deepEqual(event.result.payloadPreview, [{需求概述: '江娱-报价单', 销售: '杨巨成'}]);
 });
