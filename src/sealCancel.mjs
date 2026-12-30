@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { config } from "./config.mjs";
 import { unwrapFabric } from "./json.mjs";
 import { sealPlainText, registrationCommand } from "./messages.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
@@ -160,8 +159,8 @@ export async function resolveCancellationTarget(message) {
 function inConversation(request, message) {
   if (!request || Boolean(request.isPrivate) !== Boolean(message.isPrivate)) return false;
   if (message.isPrivate) return request.sender === message.sender;
-  const group = String(message.sessionId);
-  return group !== String(config.groupTid) && config.sealGroupTids.includes(group) && String(request.groupId) === group;
+  const group = String(message.sessionId || "");
+  return Boolean(group) && String(request.groupId) === group;
 }
 
 function matchesQuotedForm(message, request) {

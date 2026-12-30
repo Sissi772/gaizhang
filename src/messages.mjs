@@ -146,7 +146,11 @@ export function extractSealCode(msg) {
 export function extractSealCodes(msg) {
   const command = commandTextAfterMention(msg);
   if (command === null || !command.includes("盖章")) return [];
-  const rest = command.replace(/加急盖章|盖章/g, " ");
+  // In a combined command the MPC list precedes the registration form.
+  // Numbers in customer names and document titles are not OA instructions.
+  const header = sealPlainText(command).split(formLabel, 1)[0];
+  if (!header.includes("盖章") || command.includes("取消盖章")) return [];
+  const rest = header.replace(/加急盖章|盖章/g, " ");
   return [...rest.matchAll(/(?:#|单号|编号|项目)?\s*([A-Za-z]?\d{4,}[A-Za-z0-9-]*)/g)]
     .map((match) => match[1])
     .filter((code) => code !== "111111")
@@ -262,7 +266,9 @@ export async function searchNearbyFileMessages(anchor) {
   const keys = extractSealCodes(anchor.raw || anchor);
   const fetched = (await Promise.all(keys.map((key) => searchPopoMessages(key)))).flat();
   const candidates = new Map();
-  for (const item of [...recentMessagesFor(anchor), ...fetched]) candidates.set(item.id, item);
+  for (const item of [...recentMessagesFor(anchor), ...fetched]) {
+    if (isOaGroup(item)) candidates.set(item.id, item);
+  }
   // A global MPC search may surface prior-month files with the same code. Keep
   // only files posted immediately around the trigger that requested the seal.
   const found = [...candidates.values()].filter((item) => (
@@ -294,7 +300,7 @@ async function searchPopoMessages(query) {
   const result = unwrapFabric(payload);
   const unique = new Map();
   for (const row of result?.result_list || []) {
-    if (!isTargetGroup(row)) continue;
+    if (!isOaGroup(row)) continue;
     const message = normalizeMessage(row);
     if (!message.id) continue;
     unique.set(message.id, message);
@@ -304,7 +310,7 @@ async function searchPopoMessages(query) {
 }
 
 export async function getContext(anchor) {
-  return recentMessagesFor(anchor).map(normalizeMessage);
+  return recentMessagesFor(anchor).filter(isOaGroup).map(normalizeMessage);
 }
 
 export function normalizeMessage(msg) {
@@ -340,8 +346,8 @@ export function collectFileBatch(anchor, context) {
     });
 }
 
-function isTargetGroup(message) {
-  const raw = message.raw || message;
-  const sessionId = raw.session_id || raw.sessionId || raw.nto || raw.to || raw.tid || "";
-  return !sessionId || String(sessionId) === String(config.groupTid);
+export function isOaGroup(message) {
+  const group = sessionId(message.raw || message) || message.sessionId;
+  return Boolean(group) && String(group) === String(config.groupTid) &&
+    (!message.sessionId || String(message.sessionId) === String(group));
 }

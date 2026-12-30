@@ -1,6 +1,6 @@
 """POPO long-connection bridge for the AE seal bot.
 
-Forward configured groups and opt-in private registration events to Node.
+Forward OA-group events, registration commands from all groups and opt-in private requests.
 """
 
 import html
@@ -39,15 +39,14 @@ def load_dotenv():
 load_dotenv()
 
 GROUP_TID = os.getenv("POPO_GROUP_TID", "8232468")
-SEAL_GROUPS = re.split(r"[,，\s]+", os.getenv("POPO_SEAL_GROUP_TID", ""))
-ALLOWED_GROUPS = {GROUP_TID, *SEAL_GROUPS} - {""}
+TABLE_ENABLED = os.getenv("SEAL_TABLE_ENABLED", "").strip().lower() == "true"
+BOT_NAMES = {"盖章小能手", "盖章小助手", os.getenv("POPO_BOT_NAME", "").strip()} - {""}
 FORWARD_URL = os.getenv("AE_WS_FORWARD_URL", "http://127.0.0.1:8797")
 APP_KEY = os.getenv("POPO_APP_KEY", "")
 APP_SECRET = os.getenv("POPO_APP_SECRET", "")
 AES_KEY = os.getenv("POPO_AES_KEY", "")
 RECEIVE_ALL_MESSAGES = os.getenv("POPO_RECEIVE_ALL_MESSAGES", "true").strip().lower() in {"1", "true", "yes", "on"}
-PRIVATE_ENABLED = (os.getenv("POPO_PRIVATE_SEAL_ENABLED", "").strip().lower() == "true"
-                   and os.getenv("SEAL_TABLE_ENABLED", "").strip().lower() == "true")
+PRIVATE_ENABLED = TABLE_ENABLED and os.getenv("POPO_PRIVATE_SEAL_ENABLED", "").strip().lower() == "true"
 PENDING_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "work", "ws-pending")
 
 
@@ -150,16 +149,28 @@ def replay_loop():
 
 def forward(event):
     data = event.event_data
-    group_id = str(data.session_id or data.to or "")
+    group_id = str(getattr(data, "session_id", "") or getattr(data, "to", "") or "").strip()
+    if not group_id:
+        return
+    payload = as_payload(event)
+    if group_id != GROUP_TID:
+        # Only forward candidate commands from other groups, not their ordinary chat or files.
+        fields = payload["eventData"]
+        if not TABLE_ENABLED or not any(is_group_candidate(fields[key]) for key in ("text", "content", "context", "notify")):
+            return
     print(
         f"[ae-ws] event type={getattr(event.event_type, 'value', event.event_type)} "
         f"uuid={data.uuid} session={group_id} msg_type={data.msg_type}",
         flush=True,
     )
-    if group_id not in ALLOWED_GROUPS:
-        print(f"[ae-ws] ignored non-target group {group_id}", flush=True)
-        return
-    forward_payload(as_payload(event))
+    forward_payload(payload)
+
+
+def is_group_candidate(value):
+    if not isinstance(value, str):
+        return False
+    text = re.sub(r"<[^>]+>", "", html.unescape(value))
+    return any(f"@{name}" in text for name in BOT_NAMES) or ("盖章小能手" in text and "加急" in text)
 
 
 def is_private_registration_text(value):
@@ -269,7 +280,7 @@ def main():
         register_private_handler(dispatcher)
     else:
         print("[ae-ws] private registration disabled; check POPO_PRIVATE_SEAL_ENABLED and SEAL_TABLE_ENABLED", flush=True)
-    print(f"[ae-ws] listening for groups {sorted(ALLOWED_GROUPS)}; forwarding to {FORWARD_URL}", flush=True)
+    print(f"[ae-ws] OA group={GROUP_TID}, all-group registration={TABLE_ENABLED}; forwarding to {FORWARD_URL}", flush=True)
     # The SDK normally reconnects by itself, but a terminal client exit or an
     # unexpected SDK exception must not silently disable the subscription.
     delay = 2

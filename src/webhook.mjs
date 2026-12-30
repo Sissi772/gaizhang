@@ -8,6 +8,7 @@ import {
   extractSealCodes,
   isConfirmSubmitTrigger,
   isFileLike,
+  isOaGroup,
   hasUrgentSealKeywords,
   isPrivateReceiver,
   isSealTrigger,
@@ -142,12 +143,13 @@ function finishRegistration(message, request) {
 }
 
 async function sendRegistrationReply(message, reply = "加急盖章请直接联系李卓军") {
-  if (!claimTriggerAcknowledgement(message.id)) return;
+  const ackId = !message.isPrivate && isOaGroup(message) ? `registration-${message.id}` : message.id;
+  if (!claimTriggerAcknowledgement(ackId)) return;
   try {
     await sendTeamText(reply, message.isPrivate ? message.sender : message.sessionId);
-    markTriggerAcknowledged(message.id);
+    markTriggerAcknowledged(ackId);
   } catch (error) {
-    releaseTriggerAcknowledgement(message.id);
+    releaseTriggerAcknowledgement(ackId);
     appendLog("SEAL_REPLY_FAILED", { triggerId: message.id, error: error.message });
   }
 }
@@ -218,7 +220,7 @@ async function cacheIncomingFile(message) {
 
 function collectCachedBatch(anchor) {
   const keys = extractSealCodes(anchor.raw || anchor);
-  const cached = recentMessagesFor(anchor);
+  const cached = recentMessagesFor(anchor).filter(isOaGroup);
   const batch = collectFileBatch(anchor, [...cached, anchor]);
   if (batch.length) return batch;
   const sorted = cached.filter((message) => isFileLike(message.raw)).sort((a, b) => {
@@ -263,6 +265,38 @@ function scheduleTrigger(anchor) {
   }, 8000);
 }
 
+async function handleOaMessage(message) {
+  const raw = message.raw;
+  const urgentReply = hasUrgentSealKeywords(raw);
+  if (urgentReply && !config.sealTable.enabled) await sendRegistrationReply(message);
+  recordRecentMessage(message);
+  if (isFileLike(raw)) void cacheIncomingFile(message);
+  if (isConfirmSubmitTrigger(raw)) {
+    if (hasHandled(message.id)) return;
+    const result = await requestSubmit(message);
+    if (result.ok && claimSubmissionNotice(result.noticeKey)) {
+      const sent = await quietSend(result.message);
+      if (sent) markSubmissionNoticeSent(result.noticeKey);
+    }
+    if (result.ok) markHandled(message.id);
+    return;
+  }
+  if (!isSealTrigger(raw)) return;
+  if (isUrgentSealTrigger(raw)) {
+    if (!hasHandled(message.id) && !scheduledTriggers.has(message.id)) scheduleTrigger(message);
+    return;
+  }
+  queueSealTrigger(message, extractSealCodes(raw));
+  if (urgentReply || !claimTriggerAcknowledgement(message.id)) return;
+  try {
+    await sendTeamText("稍等哦，当晚六点提交");
+    markTriggerAcknowledged(message.id);
+  } catch (error) {
+    releaseTriggerAcknowledgement(message.id);
+    appendLog("TRIGGER_ACK_FAILED", { triggerId: message.id, error: error.message });
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method !== "POST") {
     const requestUrl = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
@@ -298,52 +332,17 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
       return;
     }
-    const group = String(message.sessionId || "");
-    if (group !== String(config.groupTid)) {
-      const registration = config.sealGroupTids.includes(group) && config.sealTable.enabled;
-      if (registration) await handleRegistrationMessage(message);
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: !registration }));
+    const group = String(message.sessionId || "").trim();
+    if (!group) {
+      res.writeHead(200).end(JSON.stringify({ ok: true, ignored: true }));
       return;
     }
-    // OA commands use their own queue. A keyword reply alone must never start a job.
-    const urgentReply = hasUrgentSealKeywords(rawMessage);
-    if (urgentReply) await sendRegistrationReply(message);
-    recordRecentMessage(message);
-    if (isFileLike(rawMessage)) void cacheIncomingFile(message);
-    if (isConfirmSubmitTrigger(rawMessage)) {
-      if (!hasHandled(message.id)) {
-        const result = await requestSubmit(message);
-        if (result.ok && claimSubmissionNotice(result.noticeKey)) {
-          const sent = await quietSend(result.message);
-          if (sent) markSubmissionNoticeSent(result.noticeKey);
-        }
-        if (result.ok) markHandled(message.id);
-      }
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
-      return;
-    }
-    if (!urgentReply && isSealTrigger(rawMessage) && !isUrgentSealTrigger(rawMessage) && claimTriggerAcknowledgement(message.id)) {
-      try {
-        await sendTeamText("稍等哦，当晚六点提交");
-        markTriggerAcknowledged(message.id);
-      } catch (error) {
-        releaseTriggerAcknowledgement(message.id);
-        appendLog("TRIGGER_ACK_FAILED", { triggerId: message.id, error: error.message });
-      }
-    }
-    if (!isSealTrigger(rawMessage)) {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, ignored: true }));
-      return;
-    }
-    if (!isUrgentSealTrigger(rawMessage)) {
-      queueSealTrigger(message, extractSealCodes(rawMessage));
-    }
-    if (!isUrgentSealTrigger(rawMessage)) {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true, deferred: true }));
-      return;
-    }
-    if (!hasHandled(message.id) && !scheduledTriggers.has(message.id)) {
-      scheduleTrigger(message);
+    const tasks = [];
+    if (config.sealTable.enabled) tasks.push(handleRegistrationMessage(message));
+    if (isOaGroup(message) && !isCancellation(message)) tasks.push(handleOaMessage(message));
+    const results = await Promise.allSettled(tasks);
+    for (const result of results) {
+      if (result.status === "rejected") appendLog("REQUEST_FAILED", { id: message.id, error: result.reason?.message });
     }
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true }));
   } catch (error) {
@@ -352,16 +351,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-const registrationGroups = new Set(config.sealGroupTids.filter(group => group !== config.groupTid));
-if (config.sealTable.enabled && (registrationGroups.size || config.privateSealEnabled)) {
+if (config.sealTable.enabled) {
+  restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion });
   if (config.privateSealEnabled) {
     restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion, isPrivate: true });
   }
-  for (const groupId of registrationGroups) {
-    restoreSealRequestSchedules({ onComplete: handleSealRequestCompletion, groupId });
-  }
 } else {
-  console.warn("[ae-bot] 登记未启用，请检查 SEAL_TABLE_ENABLED、POPO_SEAL_GROUP_TID 和 POPO_PRIVATE_SEAL_ENABLED");
+  console.warn("[ae-bot] 登记未启用，请检查 SEAL_TABLE_ENABLED");
 }
 
 const port = config.webhookPort;

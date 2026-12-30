@@ -65,32 +65,68 @@ export function parseRequestText(input, filename = "") {
 
 // POPO indexes the embedded file after the message body. The context API
 // returns the body alone. Only compare representations of the same UUID.
-export async function lookupInlineFile(anchor, invoke = invokePopoTool) {
+export async function lookupInlineFile(anchor, invoke = invokePopoTool, sleep = delay) {
   const { sessionId, sender, id, timetag } = anchor;
   const group = String(sessionId || "");
-  if (anchor.isPrivate || !config.sealGroupTids.includes(group) || group === String(config.groupTid) ||
+  if (anchor.isPrivate || !group ||
       !id || !sender || !Number.isSafeInteger(timetag) || timetag < 1e12) return null;
 
   const params = ["query=盖章小能手", "type=1", "page=0", "pageSize=20", "msgType=0",
     `sessionList=${JSON.stringify([group])}`, `timeStart=${timetag - 5000}`, `timeEnd=${timetag + 5000}`];
-  let hit;
-  for (const wait of [0, 1500, 3500]) {
-    if (wait) await delay(wait);
-    const search = unwrapFabric(await invoke("popo_message_search", params, 10000));
-    if (!Array.isArray(search?.result_list)) throw new Error("search unavailable");
-    hit = search.result_list.find(row => String(row.session_id) === group &&
+  // POPO may index the body first and add the filename later. Retry reads only.
+  const deadline = Date.now() + 45000;
+  const query = async (tool, args) => {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error("lookup deadline");
+    return unwrapFabric(await invoke(tool, args, Math.min(remaining, 12000)));
+  };
+  let reason = "message not indexed";
+  for (const wait of [0, 1500, 3500, 7000, 12000]) {
+    if (Date.now() + wait >= deadline) break;
+    if (wait) await sleep(wait);
+    let search;
+    try {
+      search = await query("popo_message_search", params);
+    } catch {
+      reason = "search failed";
+      continue;
+    }
+    if (!Array.isArray(search?.result_list)) {
+      reason = "search unavailable";
+      continue;
+    }
+    const hit = search.result_list.find(row => String(row.session_id) === group &&
       row.msg_id === id && row.nfrom === sender && Math.abs(Number(row.t_msg) - timetag) <= 5000);
-    if (hit) break;
+    if (!hit) {
+      reason = "message not indexed";
+      continue;
+    }
+    const indexed = sealPlainText(hit.content);
+    if (!/\.[a-z0-9]{1,10}$/i.test(indexed)) {
+      reason = "filename not indexed";
+      continue;
+    }
+    const sessionMsg = [{ sessionId: group, sessionType: hit.sessionType, uuids: [id], msgTime: [hit.t_msg] }];
+    let detail;
+    try {
+      detail = await query("popo_message_context", [`sessionMsg=${JSON.stringify(sessionMsg)}`]);
+    } catch {
+      reason = "context failed";
+      continue;
+    }
+    const session = detail?.msgContext?.find(item => String(item.sessionId) === group);
+    const original = session?.contextInfo?.flat().find(row => row.uuid === id && row.nfrom === sender);
+    const body = sealPlainText(original?.context);
+    if (!body || indexed === body) {
+      reason = body ? "no distinct filename" : "message body unavailable";
+      continue;
+    }
+    return indexedAttachment(body, indexed);
   }
-  if (!hit) throw new Error("message not indexed");
-  const sessionMsg = [{ sessionId: group, sessionType: hit.sessionType, uuids: [id], msgTime: [hit.t_msg] }];
-  const detail = unwrapFabric(await invoke("popo_message_context", [`sessionMsg=${JSON.stringify(sessionMsg)}`], 10000));
-  const session = detail?.msgContext?.find(item => String(item.sessionId) === group);
-  const original = session?.contextInfo?.flat().find(row => row.uuid === id && row.nfrom === sender);
-  const body = sealPlainText(original?.context);
-  const indexed = sealPlainText(hit.content);
-  if (!body || !indexed) throw new Error("message body unavailable");
-  if (indexed === body) return null;
+  throw new Error(reason);
+}
+
+function indexedAttachment(body, indexed) {
   const suffix = indexed.slice(body.length);
   if (!indexed.startsWith(body) || !/^\s/u.test(suffix)) throw new Error("message body mismatch");
   const name = suffix.trim();

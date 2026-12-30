@@ -3,6 +3,7 @@ import {
   collectFileBatch,
   extractSealCodes,
   getContext,
+  isOaGroup,
   isUrgentSealTrigger,
   searchNearbyFileMessages,
   searchRecentSealTriggers,
@@ -236,7 +237,7 @@ async function runTick() {
     searchRecentConfirmTriggers(),
   ]);
   console.log(`[ae-bot] cached trigger candidates: ${triggers.length}`);
-  const queuedTriggers = queuedSealTriggers().map(normalizeQueuedTrigger);
+  const queuedTriggers = queuedSealTriggers().filter(isOaGroup).map(normalizeQueuedTrigger);
   const triggerMap = new Map();
   for (const trigger of [...queuedTriggers, ...triggers]) triggerMap.set(trigger.id, trigger);
   const allTriggers = [...triggerMap.values()];
