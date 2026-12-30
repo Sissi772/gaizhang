@@ -63,6 +63,12 @@ function projectFieldId(fields) {
   return fieldId(project);
 }
 
+function optionIdByName(field, name) {
+  const options = field?.property?.options || field?.options || [];
+  const hit = options.find((option) => String(option?.name || "").trim() === String(name || "").trim());
+  return hit ? String(hit.id || hit.name || name) : String(name || "");
+}
+
 export async function createSealRecords(rows) {
   if (!rows.length) return { success: 0, records: [], dryRun: true, rows };
   if (config.sealTable.dryRun) {
@@ -78,13 +84,17 @@ export async function createSealRecords(rows) {
   }
   const { overview, sales, fields } = await getSealTableFields();
   const projectId = rows.some(row => row.project) ? projectFieldId(fields) : null;
+  const progressField = rows.some(row => row.progress) ? findField(fields, "处理进度") : null;
+  const progressId = progressField ? fieldId(progressField) : null;
+  const projectField = rows.some(row => row.project) ? findField(fields, "项目") : null;
   const records = rows.map((row) => {
     const overviewId = fieldId(overview);
     const salesId = fieldId(sales);
     if (!overviewId) throw new Error("目标多维表的“需求概述”字段缺少 fieldId");
     const data = { [overviewId]: row.overview };
-    if (row.sales && salesId) data[salesId] = row.sales;
-    if (row.project) data[projectId] = row.project;
+    if (row.sales && salesId) data[salesId] = optionIdByName(sales, row.sales);
+    if (row.project && projectId) data[projectId] = optionIdByName(projectField, row.project);
+    if (row.progress && progressId) data[progressId] = optionIdByName(progressField, row.progress);
     return data;
   });
   const response = await invokePopoTool("popo_doc_record_batch_create", [
@@ -101,15 +111,15 @@ export async function createSealRecords(rows) {
   if (recordIds.length) {
     const readbackResponse = await invokePopoTool("popo_doc_record_batch_get", [
       ...tableParams(),
-      `payload=${JSON.stringify({ recordIds, selectFields: [fieldId(overview), fieldId(sales), projectId].filter(Boolean) })}`,
+      `payload=${JSON.stringify({ recordIds, selectFields: [fieldId(overview), fieldId(sales), projectId, progressId].filter(Boolean) })}`,
     ]);
     const readbackData = unwrapFabric(readbackResponse);
     const readback = Array.isArray(readbackData) ? readbackData : readbackData?.records || [];
-    verifyReadback(readback, records, fieldId(overview), fieldId(sales), projectId);
+    verifyReadback(readback, records, fieldId(overview), fieldId(sales), projectId, progressId);
   }
   return { ...data, records: created, dryRun: false, rows, fields: { overview, sales } };
 }
-function verifyReadback(readback, expectedRecords, overviewId, salesId, projectId) {
+function verifyReadback(readback, expectedRecords, overviewId, salesId, projectId, progressId) {
   if (readback.length !== expectedRecords.length) {
     throw new Error(`多维表回读记录数量不一致，预期 ${expectedRecords.length}，实际 ${readback.length}`);
   }
@@ -119,7 +129,8 @@ function verifyReadback(readback, expectedRecords, overviewId, salesId, projectI
       item?.[overviewId] === expected[overviewId] &&
       ((!projectId && !expected[salesId]) ||
         (item?.[salesId]?.name ?? item?.[salesId] ?? "") === (expected[salesId] ?? "")) &&
-      (!projectId || !expected[projectId] || (item?.[projectId]?.name ?? item?.[projectId]) === expected[projectId])
+      (!projectId || !expected[projectId] || (item?.[projectId]?.name ?? item?.[projectId]) === expected[projectId]) &&
+      (!progressId || !expected[progressId] || (item?.[progressId]?.name ?? item?.[progressId]) === expected[progressId])
     ));
     if (matched < 0) throw new Error("多维表回读校验失败，字段值与写入值不一致");
     actual.splice(matched, 1);
