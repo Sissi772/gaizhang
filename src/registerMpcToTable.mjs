@@ -7,6 +7,11 @@ process.env.SEAL_TABLE_DRY_RUN = "false";
 const { config } = await import("./config.mjs");
 const { createSealRecords } = await import("./sealTable.mjs");
 
+function projectFromName(name) {
+  const match = String(name).match(/\b([A-Za-z]{1,3}\d{1,3})NA\b/i);
+  return match ? match[1].toUpperCase() : "网易游戏";
+}
+
 const files = process.argv.slice(2).map((file) => path.resolve(file));
 if (!files.length) {
   console.error("usage: node src/registerMpcToTable.mjs <file1.xlsx> [file2.xlsx ...]");
@@ -20,7 +25,7 @@ if (!config.sealTable.enabled) {
 
 const rows = files.map((file) => ({
   overview: path.basename(file),
-  project: "网易游戏",
+  project: projectFromName(path.basename(file)),
   progress: "OA流程中",
   originalFileName: path.basename(file),
   sourceMessageId: "",
