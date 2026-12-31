@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { unwrapFabric } from "./json.mjs";
-import { sealPlainText, registrationCommand } from "./messages.mjs";
+import { sealPlainText, registrationCommand, isOaGroup } from "./messages.mjs";
 import { invokePopoTool } from "./popoTool.mjs";
 import { hasValidRegistrationSource, parseRequestText } from "./sealRequest.mjs";
-import { cancelTableRecord } from "./sealTable.mjs";
+import { cancelTableRecord, findQuotedRecord } from "./sealTable.mjs";
 import {
   claimSealCancellation, releaseSealCancellation, getSealRequest, readState, updateSealRequest,
 } from "./state.mjs";
@@ -19,31 +19,34 @@ const missing = "未找到对应的盖章登记记录，无法取消。";
 const ambiguous = "无法唯一确认引用的盖章需求，请联系李卓军核对。";
 const uncertain = "暂时无法确认取消结果，请联系李卓军核对。";
 const compact = text => sealPlainText(text).replace(/\s+/gu, " ");
-const cancelWords = /^(?:请\s*)?(?:帮我\s*)?取消盖章[。！!，,\s]*$/u;
-
-// POPO may concatenate the quoted form and the new reply. Only the final
-// wake word and its own command may trigger a cancellation.
-export function isCancellation(message) {
+// A type-211 reply can contain the entire original form before the new command.
+// Separate that prefix before any form parser sees the message.
+function cancellationReply(message) {
   const raw = message.raw;
-  const wake = message.isPrivate ? "盖章小能手" : "@盖章小能手";
-  return [raw.text, raw.content, raw.context, raw.notify, raw.msg].some(value => {
-    if (typeof value !== "string") return false;
-    const text = compact(value);
-    const pos = text.lastIndexOf(wake);
-    if (pos < 0 || (pos > 0 && !/\s/u.test(text[pos - 1]))) return false;
-    if (message.isPrivate && pos && !hasQuote(raw)) return false;
-    const command = text.slice(pos + wake.length).replace(/^[\s:：,，、-]+/u, "");
-    return cancelWords.test(command);
-  });
+  for (const value of [raw.text, raw.content, raw.context, raw.notify, raw.msg]) {
+    if (typeof value !== "string") continue;
+    const text = compact(value).replace(/[\u200b\ufeff]/gu, "");
+    const match = text.match(/(@?盖章小(?:能手|助手))[\s:：,，、-]*(?:请\s*)?(?:帮我\s*)?取消盖章[。！!，,\s]*$/u);
+    if (!match || (!message.isPrivate && !match[1].startsWith("@"))) continue;
+    const prefix = text.slice(0, match.index).trim();
+    if (!prefix) return { prefix };
+    if (hasQuote(raw) || registrationCommand({ isPrivate: message.isPrivate, raw: { text: prefix } })) {
+      return { prefix };
+    }
+  }
+  return null;
+}
+
+export function isCancellation(message) {
+  return Boolean(cancellationReply(message));
 }
 
 function hasQuote(raw) {
-  return Number(raw.msgType || raw.msg_type) === 211 || raw.quoteUuid || raw.quoteInfo ||
-    raw.quoteInfos?.length || raw.quotedMsg?.length;
+  return Number(raw.msgType || raw.msg_type) === 211 || quoteId(raw).length > 0 || quotes(raw).length > 0;
 }
 
 function quotes(raw) {
-  return [raw.quoteInfo, raw.quoteInfos, raw.quotedMsg, raw.quoted_msg]
+  return [raw.quoteInfo, raw.quoteInfos, raw.quotedMsg, raw.quoted_msg, raw.quote_info, raw.quote_infos]
     .flat().filter(item => item && typeof item === "object");
 }
 
@@ -84,8 +87,14 @@ async function indexedQuote(message) {
   const time = stamp > 0 && stamp < 1e10 ? stamp * 1000 : stamp || Date.now();
   for (const wait of [0, 1500, 3500]) {
     if (wait) await delay(wait);
-    const { rows } = await groupSearch(group, time - 10000, time + 10000);
-    const reply = rows.find(row => row.msg_id === message.id && row.nfrom === message.sender);
+    const { rows, partial } = await groupSearch(group, time - 10000, time + 10000);
+    const exact = rows.find(row => row.msg_id === message.id && row.nfrom === message.sender);
+    const prefix = cancellationReply(message)?.prefix;
+    const replies = !exact && !partial && prefix ? rows.filter(row =>
+      row.nfrom === message.sender && Number(row.msg_type) === 211 &&
+      Math.abs(Number(row.t_msg) - time) < 1000 && cancellationReply({ raw: row })?.prefix === prefix
+    ) : [];
+    const reply = exact || (replies.length === 1 ? replies[0] : null);
     if (!reply) continue;
     if (Number(reply.msg_type) !== 211 || !isCancellation({ raw: reply })) return null;
     return reply.quotedMsg?.length === 1 ? reply.quotedMsg[0] : null;
@@ -104,56 +113,94 @@ function matchesIndexedText(indexed, body, request) {
   return suffix === compact(request.files?.[0]?.name);
 }
 
-// A minute-only citation cannot distinguish repeated identical applications.
-// Resolve the original UUID from the group history, including failed attempts.
-async function resolveTimedQuote(message, quote) {
-  const window = quoteWindow(quote.time || quote.timetag || quote.msgTime);
-  const body = compact(quote.content || quote.context || quote.text);
-  if (!window || !body) return null;
+function quoteText(quote) {
+  return compact(quote?.content || quote?.context || quote?.text);
+}
+
+function localCandidates(message, body, window, sender) {
+  const command = registrationCommand({ isPrivate: message.isPrivate, raw: { text: body } });
+  if (!command) return [];
+  return readState().sealRequests.filter(request => {
+    if (!inConversation(request, message) || (sender && request.sender !== sender)) return false;
+    const time = quoteWindow(request.sourceTime)?.start ?? Date.parse(request.createdAt);
+    if (window && !(time >= window.start && time < window.start + window.span)) return false;
+    const original = compact(request.form?.raw);
+    return original && matchesIndexedText(compact(command), original, request);
+  });
+}
+
+// Some group search IDs differ from the SDK UUID. Confirm the original
+// message by conversation, time and full body before consulting the table.
+async function resolveGroupQuote(message, body, window) {
   const { start, span } = window;
-  if (message.isPrivate) {
-    const command = registrationCommand({ isPrivate: true, raw: { text: body } });
-    if (!command) return null;
-    const requests = readState().sealRequests.filter(request => {
-      if (!request.isPrivate || request.sender !== message.sender) return false;
-      const time = quoteWindow(request.sourceTime)?.start ?? Date.parse(request.createdAt);
-      if (!(time >= start && time < start + span)) return false;
-      const original = compact(request.form?.raw);
-      return matchesIndexedText(command, original, request);
-    });
-    return requests.length === 1 ? requests[0].id : null;
-  }
   const { rows, partial } = await groupSearch(String(message.sessionId), start - 1, start + span);
-  if (partial) return null;
-  const candidates = rows.filter(row => {
+  if (partial) return { error: ambiguous };
+  const sources = rows.filter(row => {
     if (row.t_msg < start || row.t_msg >= start + span || Number(row.msg_type) === 211) return false;
     const text = compact(row.content);
     return text === body || text.startsWith(body + " ");
   });
-  if (candidates.length !== 1) return null;
-  const [source] = candidates;
+  if (sources.length > 1) return { error: ambiguous };
+  const [source] = sources;
+  if (!source) {
+    const local = localCandidates(message, body, window, message.sender);
+    if (local.length === 1) return { id: local[0].id };
+    return { error: local.length ? ambiguous : missing };
+  }
   const original = getSealRequest(source.msg_id);
-  if (original && source.nfrom !== original.sender) return null;
-  if (original && !matchesIndexedText(compact(source.content), body, original)) return null;
-  return source.msg_id;
+  if (original) {
+    if (original.sender !== source.nfrom || !matchesIndexedText(compact(source.content), body, original)) {
+      return { error: ambiguous };
+    }
+    return { id: original.id };
+  }
+  const candidates = localCandidates(message, body, window, source.nfrom);
+  if (candidates.length > 1) return { error: ambiguous };
+  if (candidates.length) return { id: candidates[0].id };
+  const command = registrationCommand({ ...message, raw: { text: body } });
+  if (!command || !source.msg_id || !source.nfrom || source.nfrom !== message.sender) return { error: missing };
+  let row;
+  if (isOaGroup(message)) {
+    const name = compact(source.content).slice(body.length).trim();
+    if (!/^[^\\/:*?"<>|]{1,245}\.[a-z0-9]{1,10}$/i.test(name) || /\.[a-z0-9]{1,10}\s/i.test(name)) {
+      return { error: ambiguous };
+    }
+    row = { overview: name, originalFileName: name, project: "网易游戏" };
+  } else {
+    const form = parseRequestText(command);
+    if (form.error || !form.sales) return { error: missing };
+    row = { ...form, overview: form.customer ? form.customer + "-" + form.fileType : form.fileType };
+  }
+  const match = await findQuotedRecord(row, Number(source.t_msg));
+  if (match.ambiguous) return { error: ambiguous };
+  if (!match.recordId || readState().sealRequests.some(r => r.recordIds?.includes(match.recordId))) {
+    return { error: missing };
+  }
+  return { id: source.msg_id, legacy: { row, recordId: match.recordId } };
 }
 
 export async function resolveCancellationTarget(message) {
-  const ids = quoteId(message.raw);
-  if (ids.length > 1 || message.raw.quotedMsg?.length > 1 || message.raw.quoteInfos?.length > 1) {
+  const raw = message.raw;
+  const ids = quoteId(raw);
+  if ([raw.quotedMsg, raw.quoted_msg, raw.quoteInfos, raw.quote_infos].some(list => Array.isArray(list) && list.length > 1)) {
     return { error: ambiguous };
   }
-  if (ids.length === 1) {
-    return { id: message.isPrivate ? privateRequestId(message.sender, ids[0]) : ids[0] };
-  }
-  let quote = quotes(message.raw).find(item => (item.time || item.timetag || item.msgTime) &&
-    (item.content || item.context || item.text));
-  if (!quote && !message.isPrivate && (hasQuote(message.raw) || message.timetag)) {
+  const known = ids.map(id => message.isPrivate ? privateRequestId(message.sender, id) : id).filter(getSealRequest);
+  if (known.length > 1) return { error: ambiguous };
+  if (known.length) return { id: known[0] };
+  let quote = quotes(raw).find(q => quoteText(q) && (q.time || q.timetag || q.msgTime));
+  const prefix = cancellationReply(message)?.prefix;
+  if (!quote && !message.isPrivate && message.timetag && !quotes(raw).some(quoteText)) {
     quote = await indexedQuote(message);
   }
-  if (!quote) return { error: quoteHint };
-  const id = await resolveTimedQuote(message, quote);
-  return id ? { id } : { error: ambiguous };
+  quote ||= quotes(raw).find(quoteText);
+  const body = quoteText(quote) || (hasQuote(raw) ? prefix : "");
+  if (!body) return { error: ids.length ? missing : quoteHint };
+  const window = quoteWindow(quote?.time || quote?.timetag || quote?.msgTime);
+  if (window && !message.isPrivate) return resolveGroupQuote(message, body, window);
+  const candidates = localCandidates(message, body, window, message.sender);
+  if (!candidates.length) return { error: missing };
+  return candidates.length === 1 ? { id: candidates[0].id } : { error: ambiguous };
 }
 
 function inConversation(request, message) {
@@ -186,18 +233,23 @@ function matchesQuotedForm(message, request) {
 
 export async function cancelSealRequest(message) {
   if (!isCancellation(message)) return quoteHint;
-  const { id, error } = await resolveCancellationTarget(message);
+  const { id, error, legacy } = await resolveCancellationTarget(message);
   if (error) return error;
   if (!claimSealCancellation(id)) return "正在处理这条盖章需求的取消申请。";
   try {
+    if (legacy) {
+      const outcome = await cancelTableRecord(legacy.recordId, legacy.row, () => {});
+      return cancellationReplyText(outcome, legacy.row);
+    }
     const request = getSealRequest(id);
     if (!inConversation(request, message)) return missing;
     if (request.status === "cancelled") return "已取消";
-    if (request.status === "cancelling") return uncertain;
+    const pending = request.status === "cancelling";
+    if (pending && !request.cancelDate) return uncertain;
     if (request.registrationSource === "ae-file" && request.rows?.length > 1) {
       return "该消息包含多份盖章需求，请联系李卓军确认要取消的文件。";
     }
-    if (request.status !== "recorded" || request.result?.dryRun || request.recordIds?.length !== 1 ||
+    if ((!pending && request.status !== "recorded") || request.result?.dryRun || request.recordIds?.length !== 1 ||
         !request.recordIds[0] || !hasValidRegistrationSource(request)) return missing;
     const row = request.rows?.[0];
     if (request.rows?.length !== 1 || row?.sourceMessageId !== id) return ambiguous;
@@ -205,22 +257,30 @@ export async function cancelSealRequest(message) {
       if (request.files.length !== 1 || !row.project || row.project !== request.form?.project ||
           (row.sales && row.sales !== request.form?.sales) ||
           row.overview !== request.files[0].name || row.originalFileName !== row.overview) return ambiguous;
-    } else if (!row.sales || !row.fileType || request.form?.customer !== row.customer || request.form?.fileType !== row.fileType) {
+    } else if (!row.sales || !row.fileType ||
+        row.overview !== (row.customer ? row.customer + "-" + row.fileType : row.fileType) ||
+        request.form?.customer !== row.customer || request.form?.fileType !== row.fileType) {
       return ambiguous;
     }
     if (!matchesQuotedForm(message, request)) return "引用内容与原登记信息不一致，未取消。";
-    const outcome = await cancelTableRecord(request.recordIds[0], row, () => {
-      if (!updateSealRequest(id, { status: "cancelling", cancelMessageId: message.id })) throw new Error("Request lost");
-    });
-    if (outcome === "preview") return "测试模式：已匹配盖章需求，未删除记录。";
-    if (outcome === "missing") return missing;
-    if (outcome === "mismatch") return row.project
-      ? "文件名、销售或项目与原需求不一致，未取消。"
-      : "销售、客户名称或文件类型与原需求不一致，未取消。";
-    if (outcome !== "cancelled") return uncertain;
-    updateSealRequest(id, { status: "cancelled", cancelledAt: new Date().toISOString() });
-    return "已取消";
+    const outcome = await cancelTableRecord(request.recordIds[0], row, day => {
+      const saved = updateSealRequest(id, { status: "cancelling", cancelMessageId: message.id, cancelDate: day });
+      if (!saved) throw new Error("Request lost");
+    }, pending ? request.cancelDate : null);
+    if (outcome === "cancelled") updateSealRequest(id, { status: "cancelled", cancelledAt: new Date().toISOString() });
+    return cancellationReplyText(outcome, row);
   } finally {
     releaseSealCancellation(id);
   }
+}
+
+function cancellationReplyText(outcome, row) {
+  if (outcome === "cancelled") return "已取消";
+  if (outcome === "completed") return "该盖章需求已完结。";
+  if (outcome === "preview") return "测试模式：已匹配盖章需求，未更新记录。";
+  if (outcome === "missing") return missing;
+  if (outcome === "mismatch") return row.project
+    ? "文件名、销售或项目与原需求不一致，未取消。"
+    : "销售、客户名称或文件类型与原需求不一致，未取消。";
+  return uncertain;
 }

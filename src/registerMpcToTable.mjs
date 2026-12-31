@@ -21,6 +21,7 @@ if (!config.sealTable.enabled) {
 const rows = files.map((file) => ({
   overview: path.basename(file),
   project: "网易游戏",
+  internalCustomer: true,
   progress: "OA流程中",
   originalFileName: path.basename(file),
   sourceMessageId: "",

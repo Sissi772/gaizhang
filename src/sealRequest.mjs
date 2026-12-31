@@ -231,7 +231,7 @@ export async function finalizeSealRequest(requestId, { onComplete } = {}) {
     if (aeFile) {
       rows = request.files.map(file => ({
         sourceMessageId: requestId, originalFileName: file.name,
-        overview: file.name, project: command.project,
+        overview: file.name, project: command.project, internalCustomer: true,
       }));
     } else {
       const { customer, fileType } = command;

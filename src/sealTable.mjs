@@ -69,6 +69,16 @@ function optionIdByName(field, name) {
   return hit ? String(hit.id || hit.name || name) : String(name || "");
 }
 
+function requiredField(fields, name, type) {
+  const field = findField(fields, name);
+  if (!field || Number(field.type) !== type) throw new Error("多维表缺少字段或类型不符：" + name);
+  return field;
+}
+
+function selected(value, expected) {
+  return (value?.id ?? value) === expected || value?.name === expected;
+}
+
 export async function createSealRecords(rows) {
   if (!rows.length) return { success: 0, records: [], dryRun: true, rows };
   if (config.sealTable.dryRun) {
@@ -79,7 +89,8 @@ export async function createSealRecords(rows) {
       dryRun: true,
       schemaResolved: false,
       rows,
-      payloadPreview: rows.map((row) => ({ 需求概述: row.overview, ...(row.sales ? { 销售: row.sales } : {}), ...(row.project ? { 项目: row.project } : {}) })),
+      payloadPreview: rows.map((row) => ({ 需求概述: row.overview, ...(row.sales ? { 销售: row.sales } : {}), ...(row.project ? { 项目: row.project } : {}),
+        ...(row.internalCustomer ? { 内部客户标识: true } : {}) })),
     };
   }
   const { overview, sales, fields } = await getSealTableFields();
@@ -87,6 +98,8 @@ export async function createSealRecords(rows) {
   const progressField = rows.some(row => row.progress) ? findField(fields, "处理进度") : null;
   const progressId = progressField ? fieldId(progressField) : null;
   const projectField = rows.some(row => row.project) ? findField(fields, "项目") : null;
+  const internalId = rows.some(row => row.internalCustomer)
+    ? fieldId(requiredField(fields, "内部客户标识", 11)) : null;
   const records = rows.map((row) => {
     const overviewId = fieldId(overview);
     const salesId = fieldId(sales);
@@ -95,6 +108,7 @@ export async function createSealRecords(rows) {
     if (row.sales && salesId) data[salesId] = optionIdByName(sales, row.sales);
     if (row.project && projectId) data[projectId] = optionIdByName(projectField, row.project);
     if (row.progress && progressId) data[progressId] = optionIdByName(progressField, row.progress);
+    if (row.internalCustomer) data[internalId] = true;
     return data;
   });
   const response = await invokePopoTool("popo_doc_record_batch_create", [
@@ -111,15 +125,15 @@ export async function createSealRecords(rows) {
   if (recordIds.length) {
     const readbackResponse = await invokePopoTool("popo_doc_record_batch_get", [
       ...tableParams(),
-      `payload=${JSON.stringify({ recordIds, selectFields: [fieldId(overview), fieldId(sales), projectId, progressId].filter(Boolean) })}`,
+      `payload=${JSON.stringify({ recordIds, selectFields: [fieldId(overview), fieldId(sales), projectId, progressId, internalId].filter(Boolean) })}`,
     ]);
     const readbackData = unwrapFabric(readbackResponse);
     const readback = Array.isArray(readbackData) ? readbackData : readbackData?.records || [];
-    verifyReadback(readback, records, fieldId(overview), fieldId(sales), projectId, progressId);
+    verifyReadback(readback, records, fieldId(overview), fieldId(sales), projectId, progressId, internalId);
   }
   return { ...data, records: created, dryRun: false, rows, fields: { overview, sales } };
 }
-function verifyReadback(readback, expectedRecords, overviewId, salesId, projectId, progressId) {
+function verifyReadback(readback, expectedRecords, overviewId, salesId, projectId, progressId, internalId) {
   if (readback.length !== expectedRecords.length) {
     throw new Error(`多维表回读记录数量不一致，预期 ${expectedRecords.length}，实际 ${readback.length}`);
   }
@@ -127,10 +141,10 @@ function verifyReadback(readback, expectedRecords, overviewId, salesId, projectI
   for (const expected of expectedRecords) {
     const matched = actual.findIndex((item) => (
       item?.[overviewId] === expected[overviewId] &&
-      ((!projectId && !expected[salesId]) ||
-        (item?.[salesId]?.name ?? item?.[salesId] ?? "") === (expected[salesId] ?? "")) &&
-      (!projectId || !expected[projectId] || (item?.[projectId]?.name ?? item?.[projectId]) === expected[projectId]) &&
-      (!progressId || !expected[progressId] || (item?.[progressId]?.name ?? item?.[progressId]) === expected[progressId])
+      (expected[salesId] ? selected(item?.[salesId], expected[salesId]) : !projectId || !item?.[salesId]) &&
+      (!expected[projectId] || selected(item?.[projectId], expected[projectId])) &&
+      (!expected[progressId] || selected(item?.[progressId], expected[progressId])) &&
+      (!expected[internalId] || item?.[internalId] === true)
     ));
     if (matched < 0) throw new Error("多维表回读校验失败，字段值与写入值不一致");
     actual.splice(matched, 1);
@@ -141,10 +155,6 @@ export function resetSealTableSchemaCache() {
   cachedSchema = null;
   cachedAt = 0;
 }
-
-
-
-
 
 // Cancellation is bound to the record ID saved by the original registration.
 // Reject business-level errors even if the CLI process itself exited normally.
@@ -160,31 +170,76 @@ async function cancellationCall(tool, payload) {
   return data;
 }
 
-export async function cancelTableRecord(recordId, row, beforeDelete) {
+// Legacy batch rows have no local record ID. Require a unique, exact match
+// to the original message and reject incomplete result sets.
+export async function findQuotedRecord(row, sourceTime) {
+  const { overview, sales, fields } = await getSealTableFields({ forceRefresh: true });
+  const title = fieldId(overview);
+  const seller = fieldId(sales);
+  const project = row.project ? projectFieldId(fields) : null;
+  const result = await cancellationCall("popo_doc_record_filter", {
+    filterInfo: { conjunction: "and", conditions: [{ fieldId: title, operator: "is", value: row.overview }] },
+    selectFields: [title, seller, project].filter(Boolean), pageSize: 20,
+  });
+  const records = result?.records;
+  if (!Array.isArray(records) || result.nextPageToken || records.length >= 20 || result.total > records.length) {
+    return { ambiguous: true };
+  }
+  const matches = records.filter(record => {
+    const data = record.data;
+    if (data?.[title] !== row.overview || (data[seller]?.name ?? data[seller] ?? "") !== (row.sales || "")) return false;
+    const delay = Number(record.createdAt) - sourceTime;
+    if (!(delay >= 0)) return false;
+    if (project) return (data[project]?.name ?? data[project]) === row.project;
+    return delay <= 120000;
+  });
+  if (matches.length > 1) return { ambiguous: true };
+  return { recordId: matches[0]?.recordId };
+}
+
+function chinaDate(timestamp) {
+  return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Shanghai" }).format(timestamp);
+}
+
+export async function cancelTableRecord(recordId, row, beforeUpdate, pendingDate) {
   const { overview, sales, fields } = await getSealTableFields({ forceRefresh: true });
   const projectId = row.project ? projectFieldId(fields) : null;
   const overviewId = fieldId(overview);
   const salesId = fieldId(sales);
-  const recordIds = [recordId];
+  const dateId = fieldId(requiredField(fields, "完结日期", 5));
+  const progress = requiredField(fields, "处理进度", 3);
+  const progressId = fieldId(progress);
+  const complete = (progress.property?.options || progress.options || []).find(option => option.name === "已完结");
+  if (!complete?.id) throw new Error("处理进度缺少已完结选项");
   async function read() {
     const result = await cancellationCall("popo_doc_record_batch_get", {
-      recordIds, selectFields: [overviewId, salesId, projectId].filter(Boolean),
+      recordIds: [recordId], selectFields: [overviewId, salesId, projectId, dateId, progressId].filter(Boolean),
     });
     const records = Array.isArray(result) ? result : result?.records;
     if (!Array.isArray(records)) throw new Error("Invalid cancellation readback");
-    return records;
+    if (records.length !== 1 || (records[0].recordId || records[0].id) !== recordId) return null;
+    return records[0].data || records[0];
   }
-  const records = await read();
-  if (records.length !== 1 || (records[0].recordId || records[0].id) !== recordId) return "missing";
-  const data = records[0].data || records[0];
-  const salesName = data[salesId]?.name ?? data[salesId];
-  const expected = row.project ? row.originalFileName : (row.customer ? row.customer + "-" + row.fileType : row.fileType);
-  if (projectId && (data[projectId]?.name ?? data[projectId]) !== row.project) return "mismatch";
-  if (data[overviewId] !== expected || (salesName || "") !== (row.sales || "")) return "mismatch";
+  function matches(data) {
+    if (!data || (data[salesId]?.name ?? data[salesId] ?? "") !== (row.sales || "")) return false;
+    if (projectId && (data[projectId]?.name ?? data[projectId]) !== row.project) return false;
+    return data[overviewId] === row.overview;
+  }
+  const original = await read();
+  if (!original) return "missing";
+  if (!matches(original)) return "mismatch";
   if (config.dryRun || config.sealTable.dryRun || !config.sealTable.enabled) return "preview";
-  beforeDelete();
-  const result = await cancellationCall("popo_doc_record_batch_delete", { recordIds });
+  const day = pendingDate || chinaDate(Date.now());
+  const isDone = data => selected(data[progressId], complete.id) || selected(data[progressId], complete.name);
+  const verified = data => matches(data) && isDone(data) && Number(data[dateId]) > 0 && chinaDate(Number(data[dateId])) === day;
+  if (verified(original)) return "cancelled";
+  if (pendingDate) return "uncertain";
+  if (isDone(original) && original[dateId]) return "completed";
+  beforeUpdate(day);
+  const result = await cancellationCall("popo_doc_record_batch_update", {
+    records: [{ recordId, data: { [dateId]: Date.parse(day + "T00:00:00+08:00"), [progressId]: complete.id } }],
+  });
   if (result?.success !== 1 || result.fail !== 0) throw new Error("Unconfirmed cancellation");
-  if ((await read()).length) throw new Error("Record remains after cancellation");
+  if (!verified(await read())) throw new Error("Cancellation readback failed");
   return "cancelled";
 }
