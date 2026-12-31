@@ -25,6 +25,13 @@ import { sendTeamImage, sendTeamText } from "./notify.mjs";
 import { createSealRequest, lookupInlineFile, formatSealRequestFeedback, restoreSealRequestSchedules, scheduleSealRequest } from "./sealRequest.mjs";
 import { downloadMessageFile } from "./downloader.mjs";
 
+// Production services can opt in explicitly even when the inherited environment is in preview mode.
+const liveTable = process.argv.includes("--live-table");
+if (liveTable) {
+  config.sealTable.enabled = true;
+  config.sealTable.dryRun = false;
+}
+
 const scheduledTriggers = new Set();
 
 function readBody(req) {
@@ -338,10 +345,14 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const tasks = [];
-    if (config.sealTable.enabled && !isOaGroup(message)) {
+    const aeGroup = isOaGroup(message);
+    const cancellation = isCancellation(message);
+    // Existing production installations use the MPC batch for AE table writes.
+    // --live-table selects the interactive writer. Both paths accept cancellations.
+    if (config.sealTable.enabled && (!aeGroup || cancellation || liveTable || config.sealTable.dryRun)) {
       tasks.push(handleRegistrationMessage(message));
     }
-    if (isOaGroup(message) && !isCancellation(message)) tasks.push(handleOaMessage(message));
+    if (aeGroup && !cancellation) tasks.push(handleOaMessage(message));
     const results = await Promise.allSettled(tasks);
     for (const result of results) {
       if (result.status === "rejected") appendLog("REQUEST_FAILED", { id: message.id, error: result.reason?.message });
@@ -365,5 +376,7 @@ if (config.sealTable.enabled) {
 const port = config.webhookPort;
 server.listen(port, () => {
   console.log(`[ae-bot] webhook listening on http://127.0.0.1:${port}`);
+  const mode = !config.sealTable.enabled ? "disabled" : config.sealTable.dryRun ? "preview" : "live";
+  console.log(`[ae-bot] sealTable=${mode}`);
   console.log(`[ae-bot] appId=${config.popoApp.id || "(unset)"}`);
 });

@@ -180,6 +180,7 @@ def is_private_registration_text(value):
     text = re.sub(r"</?(?:p|div|span|a|b|strong|font|HLT)\b[^>]*>", "", text, flags=re.I).strip()
     return (("盖章小能手" in text and "加急" in text)
             or text.startswith("盖章小能手")
+            or re.search(r"盖章小(?:能手|助手)[\s:：,，、-]*(?:请\s*)?(?:帮我\s*)?取消盖章[。！!，,\s]*$", text)
             or re.match(r"^盖章(?:小助手)?(?:$|\s*(?:销售|客户(?:名称)?|文件类型)\s*[:：])", text))
 
 

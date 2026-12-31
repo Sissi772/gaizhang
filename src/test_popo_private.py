@@ -58,6 +58,8 @@ class PrivateBridgeTest(unittest.TestCase):
         self.assertEqual(len(self.sent), 2)
 
     def test_cancellation_keeps_the_original_message_reference(self):
+        bridge.forward_private(event("盖章小助手，取消盖章", msg_type=211))
+        self.assertEqual(self.sent[-1]["eventData"]["text"], "盖章小助手，取消盖章")
         bridge.forward_private(event("盖章小能手，帮我取消盖章", msg_type=211,
                                      quote_info=SimpleNamespace(uuid="source")))
         self.assertEqual(self.sent[-1]["eventData"]["quoteInfo"]["uuid"], "source")
